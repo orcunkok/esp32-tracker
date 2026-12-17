@@ -2,10 +2,10 @@
 
 ESP32-S3 camera web server with a simple tennis-ball color tracker.
 
-- `http://<ip>/` – viewer: live stream, camera/stream fps, per-stage timings, ball position, tracker sliders, mask toggle
+- `http://<ip>/` – viewer: live stream, camera/stream fps, per-stage timings, ball position
 - `http://<ip>:81/stream` – MJPEG stream (ball box drawn in green)
-- `http://<ip>/status` – JSON: fps, timings, ball `{found,x,y,w,h,pixels}`, current config
-- `http://<ip>/config?hmin=40&hmax=85&smin=90&vmin=70&minpix=15&quality=60&mask=0` – tune live
+- `http://<ip>/status` – JSON: fps, timings, frame counter, encode errors, ball `{found,x,y,w,h,pixels}`, current config
+- `http://<ip>/config?amin=-40&amax=20&cmin=20&ymin=60&minpix=12&quality=80&mask=1` – debug: tune tracker live, `mask=1` paints matches magenta
 - `http://<ip>/capture` – latest JPEG
 - `http://<ip>/reg?addr=0x01[&val=..]` – debug: read/write sensor registers
 
@@ -17,16 +17,16 @@ ESP32-S3 (8 MB flash, 8 MB octal PSRAM, CH343 USB-serial) with a **GC0308** sens
 
 ## Pipeline
 
-A camera task pinned to core 1 does: capture RGB565 QVGA → track ball → draw box → JPEG encode → publish.
+A camera task pinned to core 1 does: capture YUV422 QVGA → track ball → draw box → JPEG encode → publish.
 HTTP handlers only copy the latest JPEG, so a slow client never stalls capture.
 
 | stage | time per frame |
 |---|---|
 | sensor (GC0308 @ 20 MHz XCLK, tuned HB) | 40 ms → **25 fps** |
-| tracker (HSV threshold on 160×120 grid + largest round blob) | ~7.5 ms |
-| JPEG encode (`esp_new_jpeg`, q60, 4:2:0, ~7.5 KB) | ~22 ms |
+| tracker (UV chroma threshold on 160×120 grid, erosion, roundest blob) | ~6 ms |
+| JPEG encode (`esp_new_jpeg`, YUYV input, q80, 4:2:0, ~25 KB outdoors) | ~33 ms |
 
-Processing (~30 ms) runs alongside the next capture (3 frame buffers, `CAMERA_GRAB_LATEST`), so the sensor is the limit.
+Processing (~40 ms) runs alongside the next capture (3 frame buffers, `CAMERA_GRAB_LATEST`), so the sensor is the limit.
 
 ## Performance notes (what was changed and why)
 
@@ -40,7 +40,7 @@ Started at ~5.5 fps; now 25 fps camera, ~24.5 fps stream.
    Measured: 0x132 → 20.0, 0xc0 → 22.6, 0x6a → 25.0, 0x40 → 26.4 (faint edge artifact), 0x20 → 27.6 (broken left columns).
    The anti-banding step (rows) is scaled to match.
 4. **XCLK stays at 20 MHz**: Espressif lists it as the max stable XCLK for GC0308.
-5. `WiFi.setSleep(false)`, `fb_count=3`, `CAMERA_GRAB_LATEST`, JPEG quality 60.
+5. `WiFi.setSleep(false)`, `fb_count=3`, `CAMERA_GRAB_LATEST`.
 
 ## "Jello" (rolling shutter)
 
@@ -52,12 +52,38 @@ It can be reduced, not removed, in firmware:
 - the real fix is hardware: a global-shutter sensor (e.g. SC031GS, SC035HGS, OV9281 are supported by Espressif),
   or a faster sensor with hardware JPEG (OV2640/OV5640) for higher fps.
 
+## Image quality
+
+- **YUV422 instead of RGB565.** RGB565 keeps only 5/6/5 bits per channel, which looked banded and muddy;
+  YUV422 keeps 8-bit luma and chroma and is also the JPEG encoder's native input. JPEG quality raised 60 → 80.
+- **Sensor ISP tuning** (GC0308 datasheet, page-0 registers), measured on outdoor frames:
+
+  | preset | clipped highlights | crushed shadows | notes |
+  |---|---|---|---|
+  | default (AE target `0xd3=0x48`) | 4.3 % | 0.4 % | |
+  | **AE target `0x38` (used)** | **3.0 %** | 0.6 % | window/sunlit floor keep detail |
+  | + contrast `0xb3=0x4c` | 6.0 % | 5.1 % | worse in a high-dynamic-range scene |
+  | + edge enhance `0x77=0x55` | 6.1 % | 4.6 % | no sharpness gain |
+  | + lower saturation `0xb1/b2=0x34` | 6.3 % | 4.7 % | duller colors |
+
+  Other useful registers: `0xb1/0xb2` Cb/Cr saturation (0x20 = 1.0, driver sets 0x40), `0xb3` contrast,
+  `0xb5` luma offset, `0x77/0x78` edge enhancement, `0xd4` current average luma (read-only).
+- If the image is soft everywhere, the lens may be out of focus: these modules focus by rotating the lens barrel.
+
 ## Tennis-ball tracker
 
-Each frame is sampled on a 160×120 grid; a pixel matches if hue ∈ [hmin,hmax] (default 40–85°, optic yellow),
-saturation ≥ smin, brightness ≥ vmin. Connected matching cells form blobs; the largest blob that is roughly round
-(fills ≥45 % of its box, aspect ≤ 2:1) and ≥ `minpix` cells is the ball. Use the **show color mask** toggle and sliders
-in the viewer to tune for your lighting (white balance shifts the ball's hue).
+Each frame is sampled on a 160×120 grid directly in the sensor's YUV data. With `yel = 128 − U` and `red = V − 128`,
+a cell matches when luma ≥ 60, chroma `√(yel² + red²)` ≥ 20, and the chroma angle `atan2(red, yel)` is between −40° and +20°.
+Measured on real frames: the ball sits at about 7° (yellow, little red), skin at about 56° (strongly red), background near gray.
+On a labelled frame this keeps 91 % of ball pixels, 3.8 % of skin pixels (scattered) and 0 % of background.
+
+Then:
+1. **Erosion**: a cell survives only if ≥ 3 of its 4 neighbours match. Removes speckle and cuts thin bridges
+   (e.g. ball touching a hand).
+2. **Blobs**: connected components; a blob must be ≥ `minpix` cells, fill ≥ 50 % of its box and have aspect ≤ 1.6.
+3. **Scoring**: `cells × fill%` — the biggest *round* blob wins, not just the biggest.
+
+Use `/config?mask=1` to see what the color rule matches (dark magenta = kept after erosion, light = removed).
 
 ## Setup
 

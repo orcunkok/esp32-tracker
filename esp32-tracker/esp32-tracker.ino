@@ -5,7 +5,7 @@
 //   http://<ip>/capture   latest JPEG
 //   http://<ip>:81/stream MJPEG stream
 //
-// Pipeline (camera task, core 1): capture RGB565 -> track ball -> draw overlay -> JPEG (esp_new_jpeg)
+// Pipeline (camera task, core 1): capture YUV422 -> track ball -> draw overlay -> JPEG (esp_new_jpeg)
 // -> publish. HTTP handlers only copy out the latest JPEG, so streaming never stalls capture.
 
 #include <WiFi.h>
@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "esp_jpeg_enc.h"
 #include "camera_pins.h"
+#include "tracker_types.h"
 #include "secrets.h"
 
 static const char *HOSTNAME = "esp32-tracker";
@@ -24,21 +25,24 @@ static const int GW = W / STEP, GH = H / STEP;
 static const size_t JPG_MAX = 64 * 1024;
 
 // ---- tunables (changed live via /config) ----
+// Ball color is tested in the sensor's own YUV chroma plane: yel = 128-U (yellowness), red = V-128.
+// Measured on real frames: tennis ball sits at angle atan2(red, yel) ~ -4..28 deg (median 7) with
+// chroma 27..54+; skin sits at 28..63 deg (median 56). Background is near gray (chroma < 15).
 struct Config {
-  volatile int hmin = 40, hmax = 85;  // hue in degrees (optic yellow ~ 55-75)
-  volatile int smin = 90;             // saturation 0-255
-  volatile int vmin = 70;             // value/brightness 0-255
-  volatile int minpix = 15;           // min blob size in grid cells (each cell = 2x2 px)
-  volatile int quality = 60;          // JPEG quality
-  volatile bool mask = false;         // paint matched pixels magenta
+  volatile int amin = -40, amax = 20;  // allowed chroma angle, degrees
+  volatile int cmin = 20;              // min chroma magnitude
+  volatile int ymin = 60;              // min luma
+  volatile int minpix = 12;            // min blob size in grid cells (after erosion)
+  volatile int quality = 80;           // JPEG quality
+  volatile bool mask = false;          // debug: paint matched cells magenta
 } cfg;
 
 // ---- shared state ----
-struct Ball { bool found; int x, y, w, h, pixels; };
 struct Stats {
   float cam_fps, stream_fps;
   float capture_ms, track_ms, encode_ms;
   int jpg_len;
+  uint32_t enc_errors;
   Ball ball;
 } stats;
 
@@ -51,68 +55,84 @@ static uint16_t sensor_pid = 0;
 static httpd_handle_t web_httpd = NULL, stream_httpd = NULL;
 
 // ======================= tracker =======================
-static uint8_t *mask_buf;    // GW*GH, 0=no 1=match 2=visited
+static uint8_t *mask_buf;    // GW*GH: 1 = color match
+static uint8_t *ero_buf;     // GW*GH: 1 = match after erosion, 2 = visited
 static uint16_t *bfs_stack;  // GW*GH
+static int tan_amin, tan_amax;  // tan(angle) * 1000, cached from cfg
 
-static inline void rgb565be(const uint8_t *p, int &r, int &g, int &b) {
-  uint16_t v = (p[0] << 8) | p[1];
-  r = (v >> 8) & 0xF8; g = (v >> 3) & 0xFC; b = (v << 3) & 0xF8;
+static void update_angle_cache() {
+  tan_amin = (int)(tanf(cfg.amin * (float)M_PI / 180) * 1000);
+  tan_amax = (int)(tanf(cfg.amax * (float)M_PI / 180) * 1000);
 }
 
-static inline bool is_ball_color(int r, int g, int b) {
-  int mx = max(r, max(g, b)), mn = min(r, min(g, b)), d = mx - mn;
-  if (mx < cfg.vmin || d == 0) return false;
-  if (d * 255 / mx < cfg.smin) return false;
-  int h;
-  if (mx == r)      h = 60 * (g - b) / d;
-  else if (mx == g) h = 120 + 60 * (b - r) / d;
-  else              h = 240 + 60 * (r - g) / d;
-  if (h < 0) h += 360;
-  return h >= cfg.hmin && h <= cfg.hmax;
+static inline YuvLayout layout() { return YuvLayout{0, 1, 2, 3}; }  // GC0308 here delivers YUYV (verified)
+
+static inline bool is_ball_color(int y, int u, int v) {
+  int yel = 128 - u, red = v - 128;
+  if (y < cfg.ymin || yel <= 0) return false;
+  if (yel * yel + red * red < cfg.cmin * cfg.cmin) return false;
+  return red * 1000 >= yel * tan_amin && red * 1000 <= yel * tan_amax;
 }
 
-static inline void put_px(uint8_t *buf, int x, int y, uint16_t c) {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  uint8_t *p = buf + (y * W + x) * 2;
-  p[0] = c >> 8; p[1] = c & 0xFF;
+// Paint one 2x2 cell (one macropixel wide) with a YUV color.
+static inline void paint_cell(uint8_t *img, int gx, int gy, uint8_t Y, uint8_t U, uint8_t V) {
+  if (gx < 0 || gy < 0 || gx >= GW || gy >= GH) return;
+  YuvLayout L = layout();
+  for (int dy = 0; dy < STEP; dy++) {
+    uint8_t *m = img + ((gy * STEP + dy) * W + gx * STEP) * 2;
+    m[L.y0] = Y; m[L.y1] = Y; m[L.u] = U; m[L.v] = V;
+  }
 }
 
-// Largest connected blob of ball-colored pixels on a 160x120 grid.
 static Ball track(uint8_t *img) {
-  const bool paint = cfg.mask;
+  YuvLayout L = layout();
+  update_angle_cache();
+  // 1. color mask on a 160x120 grid (one macropixel per cell, every 2nd row)
   for (int gy = 0; gy < GH; gy++) {
     const uint8_t *row = img + (gy * STEP * W) * 2;
     for (int gx = 0; gx < GW; gx++) {
-      int r, g, b;
-      rgb565be(row + gx * STEP * 2, r, g, b);
-      bool m = is_ball_color(r, g, b);
-      mask_buf[gy * GW + gx] = m;
-      if (m && paint) {
-        put_px(img, gx * STEP, gy * STEP, 0xF81F); put_px(img, gx * STEP + 1, gy * STEP, 0xF81F);
-        put_px(img, gx * STEP, gy * STEP + 1, 0xF81F); put_px(img, gx * STEP + 1, gy * STEP + 1, 0xF81F);
-      }
+      const uint8_t *m = row + gx * 4;
+      mask_buf[gy * GW + gx] = is_ball_color((m[L.y0] + m[L.y1]) >> 1, m[L.u], m[L.v]);
     }
   }
+  // 2. erosion: keep a cell only if >= 3 of its 4 neighbours also match.
+  //    Removes speckle (stray skin/foliage pixels) and cuts thin bridges between the ball and a hand.
+  memset(ero_buf, 0, GW * GH);
+  for (int gy = 1; gy < GH - 1; gy++)
+    for (int gx = 1; gx < GW - 1; gx++) {
+      int i = gy * GW + gx;
+      if (mask_buf[i] && mask_buf[i - 1] + mask_buf[i + 1] + mask_buf[i - GW] + mask_buf[i + GW] >= 3) ero_buf[i] = 1;
+    }
+  if (cfg.mask)
+    for (int i = 0; i < GW * GH; i++)
+      if (mask_buf[i]) paint_cell(img, i % GW, i / GW, ero_buf[i] ? 105 : 160, 212, 235);  // magenta
 
+  // 3. connected blobs; keep the most ball-like one
   Ball best = {false, 0, 0, 0, 0, 0};
+  int best_score = 0;
   for (int start = 0; start < GW * GH; start++) {
-    if (mask_buf[start] != 1) continue;
+    if (ero_buf[start] != 1) continue;
     int sp = 0, n = 0, x0 = GW, x1 = 0, y0 = GH, y1 = 0;
-    bfs_stack[sp++] = start; mask_buf[start] = 2;
+    bfs_stack[sp++] = start; ero_buf[start] = 2;
     while (sp) {
       int i = bfs_stack[--sp], x = i % GW, y = i / GW;
       n++;
       if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-      if (x > 0      && mask_buf[i - 1] == 1)  { mask_buf[i - 1] = 2;  bfs_stack[sp++] = i - 1; }
-      if (x < GW - 1 && mask_buf[i + 1] == 1)  { mask_buf[i + 1] = 2;  bfs_stack[sp++] = i + 1; }
-      if (y > 0      && mask_buf[i - GW] == 1) { mask_buf[i - GW] = 2; bfs_stack[sp++] = i - GW; }
-      if (y < GH - 1 && mask_buf[i + GW] == 1) { mask_buf[i + GW] = 2; bfs_stack[sp++] = i + GW; }
+      if (x > 0      && ero_buf[i - 1] == 1)  { ero_buf[i - 1] = 2;  bfs_stack[sp++] = i - 1; }
+      if (x < GW - 1 && ero_buf[i + 1] == 1)  { ero_buf[i + 1] = 2;  bfs_stack[sp++] = i + 1; }
+      if (y > 0      && ero_buf[i - GW] == 1) { ero_buf[i - GW] = 2; bfs_stack[sp++] = i - GW; }
+      if (y < GH - 1 && ero_buf[i + GW] == 1) { ero_buf[i + GW] = 2; bfs_stack[sp++] = i + GW; }
     }
+    if (n < cfg.minpix) continue;
     int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
-    bool roundish = n * 100 >= bw * bh * 45 && bw <= 2 * bh && bh <= 2 * bw;  // disc fills ~78% of its box
-    if (roundish && n >= cfg.minpix && n > best.pixels) {
-      best = {true, (x0 + x1 + 1) * STEP / 2, (y0 + y1 + 1) * STEP / 2,
-              (x1 - x0 + 1) * STEP, (y1 - y0 + 1) * STEP, n};
+    int fill = n * 100 / (bw * bh);                           // a disc fills ~78% of its box
+    bool round = fill >= 50 && bw * 10 <= bh * 16 && bh * 10 <= bw * 16;  // aspect <= 1.6
+    if (!round) continue;
+    int score = n * fill;                                     // big and round wins
+    if (score > best_score) {
+      best_score = score;
+      // +1 cell each side compensates for the erosion
+      best = {true, (x0 + x1 + 1) * STEP / 2, (y0 + y1 + 1) * STEP / 2, (bw + 2) * STEP, (bh + 2) * STEP, n};
     }
   }
   return best;
@@ -120,23 +140,23 @@ static Ball track(uint8_t *img) {
 
 static void draw_ball(uint8_t *img, const Ball &b) {
   if (!b.found) return;
-  const uint16_t c = 0x07E0;  // green
-  int x0 = b.x - b.w / 2, x1 = b.x + b.w / 2, y0 = b.y - b.h / 2, y1 = b.y + b.h / 2;
-  for (int t = 0; t < 2; t++) {
-    for (int x = x0; x <= x1; x++) { put_px(img, x, y0 - t, c); put_px(img, x, y1 + t, c); }
-    for (int y = y0; y <= y1; y++) { put_px(img, x0 - t, y, c); put_px(img, x1 + t, y, c); }
-  }
-  for (int d = -4; d <= 4; d++) { put_px(img, b.x + d, b.y, c); put_px(img, b.x, b.y + d, c); }
+  const uint8_t Y = 150, U = 44, V = 21;  // bright green
+  int gx0 = (b.x - b.w / 2) / STEP, gx1 = (b.x + b.w / 2) / STEP;
+  int gy0 = (b.y - b.h / 2) / STEP, gy1 = (b.y + b.h / 2) / STEP;
+  for (int gx = gx0; gx <= gx1; gx++) { paint_cell(img, gx, gy0, Y, U, V); paint_cell(img, gx, gy1, Y, U, V); }
+  for (int gy = gy0; gy <= gy1; gy++) { paint_cell(img, gx0, gy, Y, U, V); paint_cell(img, gx1, gy, Y, U, V); }
+  int cx = b.x / STEP, cy = b.y / STEP;
+  for (int d = -2; d <= 2; d++) { paint_cell(img, cx + d, cy, Y, U, V); paint_cell(img, cx, cy + d, Y, U, V); }
 }
 
 // ======================= camera task =======================
 static void camera_task(void *) {
   jpeg_enc_config_t ec = DEFAULT_JPEG_ENC_CONFIG();
   ec.width = W; ec.height = H;
-  ec.src_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // esp32-camera delivers RGB565 big-endian
+  ec.src_type = JPEG_PIXEL_FORMAT_YCbYCr;  // YUYV: the encoder's native input, no color conversion
   ec.subsampling = JPEG_SUBSAMPLE_420;
   ec.quality = cfg.quality;
-  ec.task_enable = true;      // Huffman stage runs on the other core
+  ec.task_enable = true;                   // Huffman stage runs on the other core
   ec.hfm_task_core = 0;
   ec.hfm_task_priority = 5;
   jpeg_enc_handle_t enc;
@@ -155,7 +175,7 @@ static void camera_task(void *) {
     camera_fb_t *fb = esp_camera_fb_get();
     int64_t t0 = esp_timer_get_time();
     if (!fb) { delay(5); continue; }
-    if (fb->width != W || fb->height != H || fb->format != PIXFORMAT_RGB565) {
+    if (fb->width != W || fb->height != H || fb->format != PIXFORMAT_YUV422) {
       esp_camera_fb_return(fb);
       continue;
     }
@@ -178,6 +198,8 @@ static void camera_task(void *) {
       stats.ball = b;
       stats.jpg_len = out_len;
       xSemaphoreGive(frame_lock);
+    } else {
+      stats.enc_errors++;
     }
 
     cap_acc += (t0 - last) / 1000.0f; trk_acc += (t1 - t0) / 1000.0f; enc_acc += (t2 - t1) / 1000.0f;
@@ -201,40 +223,17 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
 <style>
   body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center}
   h1{font-size:1rem;font-weight:500;margin:12px}
-  img{width:min(100vw,640px);image-rendering:pixelated;background:#000}
+  img{width:min(100vw,640px);background:#000}
   #stats{font:13px ui-monospace,monospace;margin:8px;white-space:pre;text-align:center}
   #ball{font-weight:600}
-  .ctl{display:grid;grid-template-columns:auto 200px 3em;gap:4px 10px;align-items:center;margin:8px}
   a{color:#8cf}
 </style></head>
 <body><h1>esp32-tracker &middot; <a href="/capture" target="_blank">snapshot</a></h1>
 <img id="s" alt="stream">
 <div id="stats">connecting…</div>
 <div id="ball">ball: –</div>
-<div class="ctl" id="ctl"></div>
-<label><input type="checkbox" id="mask"> show color mask</label>
 <script>
-const host = location.hostname;
-document.getElementById('s').src = location.protocol + '//' + host + ':81/stream';
-const sliders = [['hmin','hue min',0,360],['hmax','hue max',0,360],['smin','sat min',0,255],
-                 ['vmin','bright min',0,255],['minpix','min size',1,200],['quality','jpeg q',10,95]];
-const ctl = document.getElementById('ctl');
-let timer;
-function send(){
-  clearTimeout(timer);
-  timer = setTimeout(()=>{
-    const q = sliders.map(([k])=>k+'='+document.getElementById(k).value);
-    q.push('mask='+(document.getElementById('mask').checked?1:0));
-    fetch('/config?'+q.join('&'));
-  },100);
-}
-for (const [k,label,min,max] of sliders){
-  ctl.insertAdjacentHTML('beforeend',`<span>${label}</span><input type=range id=${k} min=${min} max=${max}><span id=${k}v></span>`);
-  const el = document.getElementById(k);
-  el.oninput = ()=>{ document.getElementById(k+'v').textContent = el.value; send(); };
-}
-document.getElementById('mask').onchange = send;
-let inited = false;
+document.getElementById('s').src = location.protocol + '//' + location.hostname + ':81/stream';
 async function poll(){
   try{
     const s = await (await fetch('/status')).json();
@@ -243,11 +242,6 @@ async function poll(){
       `sensor wait ${s.capture_ms.toFixed(1)} ms · track ${s.track_ms.toFixed(1)} ms · encode ${s.encode_ms.toFixed(1)} ms · ${(s.jpg_len/1024).toFixed(1)} KB`;
     const b = s.ball;
     document.getElementById('ball').textContent = b.found ? `ball: x=${b.x} y=${b.y} size=${b.w}×${b.h}` : 'ball: not found';
-    if (!inited){
-      for (const [k] of sliders){ const el=document.getElementById(k); el.value=s.cfg[k]; document.getElementById(k+'v').textContent=s.cfg[k]; }
-      document.getElementById('mask').checked = !!s.cfg.mask;
-      inited = true;
-    }
   }catch(e){ document.getElementById('stats').textContent = 'status error'; }
   setTimeout(poll, 300);
 }
@@ -267,12 +261,12 @@ static esp_err_t status_handler(httpd_req_t *req) {
   xSemaphoreGive(frame_lock);
   snprintf(buf, sizeof(buf),
            "{\"cam_fps\":%.2f,\"stream_fps\":%.2f,\"capture_ms\":%.2f,\"track_ms\":%.2f,\"encode_ms\":%.2f,"
-           "\"jpg_len\":%d,\"width\":%d,\"height\":%d,\"sensor_pid\":%u,"
+           "\"jpg_len\":%d,\"frame\":%u,\"enc_errors\":%u,\"width\":%d,\"height\":%d,\"sensor_pid\":%u,"
            "\"ball\":{\"found\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"pixels\":%d},"
-           "\"cfg\":{\"hmin\":%d,\"hmax\":%d,\"smin\":%d,\"vmin\":%d,\"minpix\":%d,\"quality\":%d,\"mask\":%d}}",
-           s.cam_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms, s.jpg_len, W, H, sensor_pid,
+           "\"cfg\":{\"amin\":%d,\"amax\":%d,\"cmin\":%d,\"ymin\":%d,\"minpix\":%d,\"quality\":%d,\"mask\":%d}}",
+           s.cam_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms, s.jpg_len, (unsigned)frame_id, (unsigned)s.enc_errors, W, H, sensor_pid,
            s.ball.found ? "true" : "false", s.ball.x, s.ball.y, s.ball.w, s.ball.h, s.ball.pixels,
-           cfg.hmin, cfg.hmax, cfg.smin, cfg.vmin, cfg.minpix, cfg.quality, cfg.mask ? 1 : 0);
+           cfg.amin, cfg.amax, cfg.cmin, cfg.ymin, cfg.minpix, cfg.quality, cfg.mask ? 1 : 0);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_sendstr(req, buf);
@@ -286,10 +280,10 @@ static void cfg_int(const char *q, const char *key, volatile int &dst, int lo, i
 static esp_err_t config_handler(httpd_req_t *req) {
   char q[256];
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
-    cfg_int(q, "hmin", cfg.hmin, 0, 360);
-    cfg_int(q, "hmax", cfg.hmax, 0, 360);
-    cfg_int(q, "smin", cfg.smin, 0, 255);
-    cfg_int(q, "vmin", cfg.vmin, 0, 255);
+    cfg_int(q, "amin", cfg.amin, -89, 89);
+    cfg_int(q, "amax", cfg.amax, -89, 89);
+    cfg_int(q, "cmin", cfg.cmin, 0, 128);
+    cfg_int(q, "ymin", cfg.ymin, 0, 255);
     cfg_int(q, "minpix", cfg.minpix, 1, GW * GH);
     cfg_int(q, "quality", cfg.quality, 10, 95);
     char v[4];
@@ -405,6 +399,10 @@ static void tune_gc0308(sensor_t *s) {
   // Anti-banding step is counted in rows; scale it with the shorter row (120 * 1000/800).
   s->set_reg(s, 0xe2, 0xff, 0x00);
   s->set_reg(s, 0xe3, 0xff, 150);
+  // Image quality, chosen by sweeping presets on outdoor frames (see README):
+  // AEC target 0x48 -> 0x38 cut clipped highlights 4.3% -> 3.0% with no loss elsewhere.
+  // Higher contrast (0xb3) clipped and crushed more; extra edge enhancement (0x77) gave nothing.
+  s->set_reg(s, 0xd3, 0xff, 0x38);
 }
 
 static bool init_camera() {
@@ -418,7 +416,9 @@ static bool init_camera() {
   c.pin_sccb_sda = SIOD_GPIO_NUM; c.pin_sccb_scl = SIOC_GPIO_NUM;
   c.pin_pwdn = PWDN_GPIO_NUM; c.pin_reset = RESET_GPIO_NUM;
   c.xclk_freq_hz = 20000000;            // GC0308 max stable XCLK per Espressif FAQ
-  c.pixel_format = PIXFORMAT_RGB565;    // GC0308 has no hardware JPEG; raw frames also feed the tracker
+  c.pixel_format = PIXFORMAT_YUV422;    // GC0308 has no HW JPEG. YUV keeps 8-bit luma/chroma (RGB565 is 5-6 bit,
+                                        // looks banded/muddy), is the JPEG encoder's native input, and the
+                                        // tracker works directly on its chroma.
   c.frame_size = FRAMESIZE_QVGA;
   c.fb_count = 3;                       // >=2 keeps DMA running while we process the previous frame
   c.fb_location = CAMERA_FB_IN_PSRAM;
@@ -444,8 +444,9 @@ void setup() {
   frame_lock = xSemaphoreCreateMutex();
   latest_jpg = (uint8_t *)heap_caps_malloc(JPG_MAX, MALLOC_CAP_SPIRAM);
   mask_buf = (uint8_t *)heap_caps_malloc(GW * GH, MALLOC_CAP_INTERNAL);
+  ero_buf = (uint8_t *)heap_caps_malloc(GW * GH, MALLOC_CAP_INTERNAL);
   bfs_stack = (uint16_t *)heap_caps_malloc(GW * GH * sizeof(uint16_t), MALLOC_CAP_INTERNAL);
-  if (!latest_jpg || !mask_buf || !bfs_stack || !init_camera()) {
+  if (!latest_jpg || !mask_buf || !ero_buf || !bfs_stack || !init_camera()) {
     Serial.println("Halting: init failed");
     while (true) delay(1000);
   }
