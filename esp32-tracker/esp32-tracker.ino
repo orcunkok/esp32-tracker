@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include "esp_camera.h"
+#include "img_converters.h"
 #include "esp_http_server.h"
 #include "camera_pins.h"
 #include "secrets.h"
@@ -33,6 +34,19 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
 <script>document.getElementById('s').src = location.protocol + '//' + location.hostname + ':81/stream';</script>
 </body></html>)HTML";
 
+// Returns a JPEG for this frame. If the sensor has no hardware JPEG, encodes in software
+// and sets *owned so the caller frees the buffer.
+static bool frame_to_jpeg(camera_fb_t *fb, uint8_t **buf, size_t *len, bool *owned) {
+  if (fb->format == PIXFORMAT_JPEG) {
+    *buf = fb->buf;
+    *len = fb->len;
+    *owned = false;
+    return true;
+  }
+  *owned = true;
+  return frame2jpg(fb, 80, buf, len);
+}
+
 static esp_err_t index_handler(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/html");
   return httpd_resp_send(req, INDEX_HTML, sizeof(INDEX_HTML) - 1);
@@ -44,10 +58,23 @@ static esp_err_t capture_handler(httpd_req_t *req) {
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
+  uint8_t *jpg;
+  size_t len;
+  bool owned;
+  bool ok = frame_to_jpeg(fb, &jpg, &len, &owned);
+  if (owned || !ok) {  // raw frame no longer needed once encoded
+    esp_camera_fb_return(fb);
+    fb = NULL;
+  }
+  if (!ok) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
-  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-  esp_camera_fb_return(fb);
+  esp_err_t res = httpd_resp_send(req, (const char *)jpg, len);
+  if (owned) free(jpg);
+  else esp_camera_fb_return(fb);
   return res;
 }
 
@@ -64,11 +91,25 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       res = ESP_FAIL;
       break;
     }
-    size_t hlen = snprintf(part, sizeof(part), STREAM_PART, fb->len);
+    uint8_t *jpg;
+    size_t len;
+    bool owned;
+    bool ok = frame_to_jpeg(fb, &jpg, &len, &owned);
+    if (owned || !ok) {
+      esp_camera_fb_return(fb);
+      fb = NULL;
+    }
+    if (!ok) {
+      Serial.println("JPEG encode failed");
+      res = ESP_FAIL;
+      break;
+    }
+    size_t hlen = snprintf(part, sizeof(part), STREAM_PART, len);
     res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, part, hlen);
-    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
-    esp_camera_fb_return(fb);
+    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)jpg, len);
+    if (owned) free(jpg);
+    else esp_camera_fb_return(fb);
     if (res != ESP_OK) break;  // client disconnected
   }
   return res;
@@ -133,6 +174,15 @@ static bool init_camera() {
   }
 
   esp_err_t err = esp_camera_init(&c);
+  if (err == ESP_ERR_NOT_SUPPORTED) {
+    // Sensor without hardware JPEG (e.g. GC0308/GC032A/OV7670): grab RGB565, encode in software.
+    Serial.println("No hardware JPEG on this sensor, using RGB565 + software JPEG");
+    esp_camera_deinit();
+    c.pixel_format = PIXFORMAT_RGB565;
+    c.frame_size = FRAMESIZE_QVGA;
+    c.fb_count = psramFound() ? 2 : 1;
+    err = esp_camera_init(&c);
+  }
   if (err != ESP_OK) {
     Serial.printf("Camera init failed: 0x%x\n", err);
     return false;

@@ -1,11 +1,13 @@
 # esp32-tracker
 
-Basic camera web server for an ESP32-S3 camera board (ESP32-S3-EYE / Freenove ESP32-S3 WROOM CAM pinout, OV2640/OV3660).
+Basic camera web server for an ESP32-S3 camera board (ESP32-S3-EYE / Freenove ESP32-S3 WROOM CAM pinout).
+
+Tested on an ESP32-S3 (8 MB flash, 8 MB octal PSRAM, CH343 USB-serial) with a **GC0308** sensor. The GC0308 has no hardware JPEG, so frames are captured as RGB565 at 320x240 and JPEG-encoded in software (~5-6 fps). Sensors with hardware JPEG (OV2640/OV3660) stream at 640x480 automatically.
 
 - `http://<ip>/` – viewer page
 - `http://<ip>/capture` – single JPEG snapshot
 - `http://<ip>:81/stream` – MJPEG stream
-- Also reachable as `http://esp32-tracker.local/`
+- Also advertised as `http://esp32-tracker.local/` via mDNS; the serial monitor prints the IP on boot
 
 ## Setup
 
