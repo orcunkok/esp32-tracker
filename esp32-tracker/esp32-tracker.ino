@@ -28,8 +28,13 @@ static const int STEP = 2;           // tracker samples every 2nd pixel -> 160x1
 static const int GW = W / STEP, GH = H / STEP;
 static const size_t JPG_MAX = 64 * 1024;
 static const float BALL_MM = 65.5f;   // tennis ball diameter
-static const int LINE_L = W * 20 / 100, LINE_R = W - W * 20 / 100;  // red guide lines, 20% from the sides
+// Red guide box, 10% in from every side (x 32..288, y 24..216 at QVGA).
+static const int BOX_L = W * 10 / 100, BOX_R = W - W * 10 / 100;
+static const int BOX_T = H * 10 / 100, BOX_B = H - H * 10 / 100;
 static const int MAX_STREAMS = 3;
+static const int XCLK_HZ = 20000000;
+static const int FB_COUNT = 3;
+static const int GC0308_HB = 0x6a;
 
 // Focal length in QVGA pixels. Default assumes a typical ~66 deg diagonal lens; /calibrate replaces it
 // with a measured value (stored in NVS).
@@ -181,13 +186,15 @@ static float refine_diameter(const uint8_t *img, const Ball &b) {
   return max(cx1 - cx0 + 1, ry1 - ry0 + 1);
 }
 
-// Thin red vertical guide lines 20% in from the left and right edges (luma on 1 px, chroma on its pair).
+// Thin red guide box 10% in from every side. In YUYV two pixels share chroma, so vertical edges set luma on
+// 1 px and chroma on its pair; horizontal edges are 1 row.
+static inline void red_px(uint8_t *img, int x, int y) {
+  uint8_t *m = img + (y * W + (x & ~1)) * 2;
+  m[(x & 1) ? 2 : 0] = 76; m[1] = 85; m[3] = 255;  // red in YUV
+}
 static void draw_guides(uint8_t *img) {
-  for (int y = 0; y < H; y++)
-    for (int x : {LINE_L, LINE_R}) {
-      uint8_t *m = img + (y * W + (x & ~1)) * 2;
-      m[(x & 1) ? 2 : 0] = 76; m[1] = 85; m[3] = 255;  // red in YUV
-    }
+  for (int y = BOX_T; y <= BOX_B; y++) { red_px(img, BOX_L, y); red_px(img, BOX_R, y); }
+  for (int x = BOX_L; x <= BOX_R; x++) { red_px(img, x, BOX_T); red_px(img, x, BOX_B); }
 }
 
 static void draw_ball(uint8_t *img, const Ball &b) {
@@ -304,6 +311,11 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   #found{font-weight:600;margin-bottom:8px}
   .cal{margin-top:14px;color:#999}
   .cal input{width:4em;background:#222;color:#ddd;border:1px solid #444}
+  #info{max-width:1040px;margin:18px auto;padding:10px 14px;border-top:1px solid #333;
+        display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:4px 24px;font:12px ui-monospace,monospace}
+  #info div{display:flex;justify-content:space-between;gap:10px}
+  #info span:first-child{color:#999}
+  #info h2{grid-column:1/-1;font:600 12px system-ui,sans-serif;color:#bbb;margin:8px 0 2px;text-transform:uppercase;letter-spacing:.05em}
 </style></head>
 <body>
 <header><h1>esp32-tracker</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
@@ -343,6 +355,7 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
       <button id="calbtn">set</button><div id="calmsg"></div></div>
   </section>
 </main>
+<section id="info"></section>
 <script>
 const $ = id => document.getElementById(id);
 const img = $('s'), view = $('view');
@@ -390,6 +403,31 @@ async function poll(){
   setTimeout(poll, 250);
 }
 poll();
+// Bottom bar: image format and sensor state (slow poll).
+const INFO = [
+  ['Frame', [['resolution', i => `${i.width}×${i.height}`], ['aspect', i => i.aspect],
+             ['sensor window', i => `${i.sensor_window} → subsampled`], ['pixel format', i => i.pixformat],
+             ['frame buffers', i => `${i.fb_count} (grab ${i.grab})`]]],
+  ['Compression', [['encoder', i => i.encoder], ['jpeg quality', i => i.quality], ['chroma subsampling', i => i.subsampling],
+             ['frame size', i => `${(i.jpg_len/1024).toFixed(1)} KB`], ['bits per pixel', i => i.bpp.toFixed(2)],
+             ['vs raw YUV422', i => `${i.ratio.toFixed(1)}× smaller`]]],
+  ['Sensor', [['sensor', i => `${i.sensor} (0x${i.sensor_pid.toString(16)})`], ['xclk', i => `${i.xclk_mhz} MHz`],
+             ['h / v blanking', i => `${i.hb} / ${i.vb}`], ['row time', i => `${i.row_us.toFixed(1)} µs`],
+             ['frame period', i => `≈${i.frame_ms.toFixed(1)} ms (${(1000/i.frame_ms).toFixed(1)} fps max)`],
+             ['rolling-shutter skew', i => `≈${(i.row_us*i.height*2/1000).toFixed(0)} ms top→bottom`]]],
+  ['Exposure & color', [['AE target / avg luma', i => `${i.ae_target} / ${i.y_avg}`],
+             ['exposure', i => `${i.exp_rows} rows ≈ ${i.exp_ms.toFixed(1)} ms`], ['global gain', i => `${i.gain.toFixed(2)}×`],
+             ['saturation Cb / Cr', i => `${i.sat_cb.toFixed(2)}× / ${i.sat_cr.toFixed(2)}×`], ['contrast', i => `${i.contrast.toFixed(2)}×`]]],
+];
+async function info(){
+  try{
+    const i = await (await fetch('/info')).json();
+    $('info').innerHTML = INFO.map(([title, rows]) =>
+      `<h2>${title}</h2>` + rows.map(([k, f]) => `<div><span>${k}</span><span>${f(i)}</span></div>`).join('')).join('');
+  }catch(e){}
+  setTimeout(info, 2000);
+}
+info();
 </script>
 </body></html>)HTML";
 
@@ -398,8 +436,14 @@ static esp_err_t index_handler(httpd_req_t *req) {
   return httpd_resp_send(req, INDEX_HTML, sizeof(INDEX_HTML) - 1);
 }
 
+// "inside" the guide box, else which edge(s) the ball center is past, e.g. "left", "top-right".
 static const char *zone_of(const Ball &b) {
-  return b.x < LINE_L ? "left" : b.x > LINE_R ? "right" : "center";
+  static const char *names[3][3] = {{"top-left", "top", "top-right"},
+                                    {"left", "inside", "right"},
+                                    {"bottom-left", "bottom", "bottom-right"}};
+  int col = b.x < BOX_L ? 0 : b.x > BOX_R ? 2 : 1;
+  int row = b.y < BOX_T ? 0 : b.y > BOX_B ? 2 : 1;
+  return names[row][col];
 }
 
 static esp_err_t status_handler(httpd_req_t *req) {
@@ -450,6 +494,39 @@ static esp_err_t bench_handler(httpd_req_t *req) {
   httpd_resp_send_chunk(req, NULL, 0);
   Serial.printf("bench: %d KB in %.0f ms\n", kb, (esp_timer_get_time() - t) / 1000.0);
   return ESP_OK;
+}
+
+// /info : image format + live sensor state, for the viewer's bottom bar (polled slowly; reads registers over SCCB).
+static esp_err_t info_handler(httpd_req_t *req) {
+  sensor_t *sn = esp_camera_sensor_get();
+  auto rd = [&](int a) { return sn->get_reg(sn, a, 0xff); };
+  int hb = ((rd(0x0f) & 0x0f) << 8) | rd(0x01);
+  int vb = ((rd(0x0f) >> 4) << 8) | rd(0x02);
+  int win_h = ((rd(0x09) & 0x01) << 8) | rd(0x0a);
+  int win_w = ((rd(0x0b) & 0x03) << 8) | rd(0x0c);
+  int exp_rows = ((rd(0x03) & 0x0f) << 8) | rd(0x04);
+  // Row time in pixel clocks = window width + HB + fixed overhead (46, measured); pixel clock = XCLK/2 for YUV.
+  float row_us = (win_w + hb + 46) / (XCLK_HZ / 2e6f);
+  float frame_ms = (win_h + 8 + vb) * row_us / 1000;
+  xSemaphoreTake(frame_lock, portMAX_DELAY);
+  int jpg_len = stats.jpg_len;
+  xSemaphoreGive(frame_lock);
+  char buf[900];
+  snprintf(buf, sizeof(buf),
+           "{\"sensor\":\"%s\",\"sensor_pid\":%u,\"width\":%d,\"height\":%d,\"aspect\":\"4:3\","
+           "\"sensor_window\":\"%dx%d\",\"pixformat\":\"YUV422 (YUYV)\",\"encoder\":\"esp_new_jpeg\","
+           "\"quality\":%d,\"subsampling\":\"4:2:0\",\"jpg_len\":%d,\"bpp\":%.2f,\"ratio\":%.1f,"
+           "\"xclk_mhz\":%.0f,\"hb\":%d,\"vb\":%d,\"row_us\":%.1f,\"frame_ms\":%.1f,"
+           "\"ae_target\":%d,\"y_avg\":%d,\"exp_rows\":%d,\"exp_ms\":%.1f,\"gain\":%.2f,"
+           "\"sat_cb\":%.2f,\"sat_cr\":%.2f,\"contrast\":%.2f,\"fb_count\":%d,\"grab\":\"latest\"}",
+           sensor_pid == 0x9b ? "GC0308" : "unknown", sensor_pid, W, H, win_w, win_h, cfg.quality, jpg_len,
+           jpg_len * 8.0f / (W * H), jpg_len ? (W * H * 2.0f) / jpg_len : 0.0f,
+           XCLK_HZ / 1e6f, hb, vb, row_us, frame_ms,
+           rd(0xd3), rd(0xd4), exp_rows, exp_rows * row_us / 1000, (rd(0x50) & 0x3f) / 16.0f,
+           rd(0xb1) / 32.0f, rd(0xb2) / 32.0f, rd(0xb3) / 64.0f, FB_COUNT);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(req, buf);
 }
 
 // /calibrate?mm=500 : with the ball held at a known distance, focal = diameter_px * distance / ball_size.
@@ -627,6 +704,7 @@ static void start_servers() {
     {.uri = "/capture", .method = HTTP_GET, .handler = capture_handler, .user_ctx = NULL},
     {.uri = "/reg", .method = HTTP_GET, .handler = reg_handler, .user_ctx = NULL},
     {.uri = "/calibrate", .method = HTTP_GET, .handler = calibrate_handler, .user_ctx = NULL},
+    {.uri = "/info", .method = HTTP_GET, .handler = info_handler, .user_ctx = NULL},
     {.uri = "/bench", .method = HTTP_GET, .handler = bench_handler, .user_ctx = NULL},
   };
   if (httpd_start(&web_httpd, &config) == ESP_OK)
@@ -646,7 +724,7 @@ static void start_servers() {
 // rolling-shutter scan (the "jello"). HB=0x6a (datasheet typical) gives ~80us rows -> ~25 fps and
 // ~20% less skew. Below ~0x40 the S3's capture breaks (black/colored columns on the left edge).
 static void tune_gc0308(sensor_t *s) {
-  const int hb = 0x6a;
+  const int hb = GC0308_HB;
   s->set_reg(s, 0xfe, 0xff, 0x00);               // register page 0
   s->set_reg(s, 0x0f, 0x0f, (hb >> 8) & 0x0f);   // HB[11:8] (VB[11:8] in the high nibble untouched)
   s->set_reg(s, 0x01, 0xff, hb & 0xff);          // HB[7:0]
@@ -669,12 +747,12 @@ static bool init_camera() {
   c.pin_vsync = VSYNC_GPIO_NUM; c.pin_href = HREF_GPIO_NUM;
   c.pin_sccb_sda = SIOD_GPIO_NUM; c.pin_sccb_scl = SIOC_GPIO_NUM;
   c.pin_pwdn = PWDN_GPIO_NUM; c.pin_reset = RESET_GPIO_NUM;
-  c.xclk_freq_hz = 20000000;            // GC0308 max stable XCLK per Espressif FAQ
+  c.xclk_freq_hz = XCLK_HZ;            // GC0308 max stable XCLK per Espressif FAQ
   c.pixel_format = PIXFORMAT_YUV422;    // GC0308 has no HW JPEG. YUV keeps 8-bit luma/chroma (RGB565 is 5-6 bit,
                                         // looks banded/muddy), is the JPEG encoder's native input, and the
                                         // tracker works directly on its chroma.
   c.frame_size = FRAMESIZE_QVGA;
-  c.fb_count = 3;                       // >=2 keeps DMA running while we process the previous frame
+  c.fb_count = FB_COUNT;                       // >=2 keeps DMA running while we process the previous frame
   c.fb_location = CAMERA_FB_IN_PSRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;     // always hand out the newest frame, drop stale ones
 
