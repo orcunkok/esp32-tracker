@@ -90,6 +90,26 @@ still measures right) and the distance is smoothed (EMA 0.4).
 The focal length defaults to 307 px (typical 66° diagonal lens at QVGA). **Calibrate once**: hold the ball at e.g. 50 cm,
 press *set* in the viewer (or `/calibrate?mm=500`). Resolution limits accuracy at range: at 3 m the ball is only ~7 px wide.
 
+## Steady tracker rate (for motor control)
+
+The tracker must never miss frames, whatever the web stream does. Measured with sensor timestamps (`fb->timestamp`):
+
+| build | idle | `/status` at 4 Hz | + stream |
+|---|---|---|---|
+| track + encode in one loop | drops every ~5 s, 120 ms gaps | — | 15.8–23.7 fps, gaps up to 240 ms |
+| tracker (core 1) / encoder (core 0) split | 13 drops/min | 48 drops/min | 158 drops/min |
+| **+ camera PSRAM DMA mode** | **0** | **0** | **0** (25.0 fps, max interval 40.6 ms) |
+
+1. **Split tasks.** The tracker task owns core 1 (priority 10) and runs capture → find ball → publish on every frame (~7 ms).
+   The JPEG encoder runs on core 0 at low priority and only gets a frame when idle; it never makes the tracker wait.
+2. **`esp_camera_set_psram_mode(true)`.** This core builds the camera driver task on core 0 (`CONFIG_CAMERA_CORE0`).
+   Without PSRAM DMA, that task copies every frame out of small internal DMA buffers and lost frames whenever Wi-Fi
+   was busy. With it, DMA writes straight into the PSRAM frame buffers.
+3. 4 frame buffers (DMA + tracker + encoder + spare); no Wi-Fi calls in the periodic serial log.
+
+`/status` reports `cam_fps` (tracker), `iv_avg_ms` / `iv_max_ms` (frame interval), `drops_win` / `drops_total`, `enc_fps`,
+`psram_dma`. The viewer shows them on the left and has a **stop/start stream** button (bottom) to compare with no stream load.
+
 ## Stream throughput (why stream fps < camera fps)
 
 Measured: the camera produces 20–25 fps, but the stream reaches ~5–10 fps at ~120–230 KB/s.

@@ -8,8 +8,11 @@
 //   http://<ip>:81/feed   same bytes as application/octet-stream, for the viewer's fetch() parser (Safari buffers
 //                         multipart/x-mixed-replace responses in fetch, so the viewer must not use /stream)
 //
-// Pipeline (camera task, core 1): capture YUV422 -> track ball -> draw overlay -> JPEG (esp_new_jpeg)
-// -> publish. HTTP handlers only copy out the latest JPEG, so streaming never stalls capture.
+// Two tasks so ball tracking never waits on the web stream:
+//   tracker task (core 1, high priority): capture YUV422 -> find ball -> publish telemetry, EVERY sensor frame.
+//     Core 1 runs nothing else, so its rate is the sensor's (25 fps) regardless of Wi-Fi/stream load.
+//   encoder task (core 0, low priority, with Wi-Fi/HTTP): takes a frame only when idle -> JPEG -> stream.
+//     It is best effort: if it's busy, the tracker returns the frame and moves on.
 
 #include <WiFi.h>
 #include <ESPmDNS.h>
@@ -32,7 +35,7 @@ static const size_t JPG_MAX = 64 * 1024;
 static const float BALL_MM = 65.5f;   // tennis ball diameter
 static const int MAX_STREAMS = 3;
 static const int XCLK_HZ = 20000000;
-static const int FB_COUNT = 3;
+static const int FB_COUNT = 4;  // DMA + tracker + encoder + 1 spare
 static const int GC0308_HB = 0x6a;
 
 // Focal length in QVGA pixels. Default assumes a typical ~66 deg diagonal lens; /calibrate replaces it
@@ -55,13 +58,38 @@ struct Config {
 
 // ---- shared state ----
 struct Stats {
-  float cam_fps, stream_fps;
+  float cam_fps, stream_fps, enc_fps;    // cam_fps = tracker rate (every frame it processed)
   float capture_ms, track_ms, encode_ms;
   float send_ms, delay_ms, stream_kbps;  // per frame on the stream: socket write time, capture->sent delay
   int jpg_len;
   uint32_t enc_errors;
+  float iv_avg_ms, iv_max_ms;            // tracker frame interval (sensor timestamps), last 1 s window
+  uint32_t drops_win, drops_total;       // sensor frames skipped by the tracker
   Ball ball;
 } stats;
+
+// Frame-interval jitter from the sensor's own timestamps. A gap > 1.5x the nominal period = skipped frame(s).
+struct Jitter {
+  int64_t last_ts = 0;
+  float nominal_ms = 40.0f, acc = 0, mx = 0;
+  uint32_t n = 0, drops = 0;
+  void add(const camera_fb_t *fb) {
+    int64_t ts = (int64_t)fb->timestamp.tv_sec * 1000000 + fb->timestamp.tv_usec;
+    if (last_ts) {
+      float iv = (ts - last_ts) / 1000.0f;
+      acc += iv; n++;
+      if (iv > mx) mx = iv;
+      if (iv > nominal_ms * 1.5f) drops += (uint32_t)(iv / nominal_ms + 0.5f) - 1;
+      else nominal_ms = nominal_ms * 0.95f + iv * 0.05f;  // track the sensor's real period
+    }
+    last_ts = ts;
+  }
+  void publish() {
+    stats.iv_avg_ms = n ? acc / n : 0; stats.iv_max_ms = mx;
+    stats.drops_win = drops; stats.drops_total += drops;
+    acc = mx = 0; n = drops = 0;
+  }
+};
 
 static SemaphoreHandle_t frame_lock;
 static uint8_t *latest_jpg;      // PSRAM
@@ -172,40 +200,30 @@ static float refine_diameter(const uint8_t *img, const Ball &b) {
   return max(cx1 - cx0 + 1, ry1 - ry0 + 1);
 }
 
-// ======================= camera task =======================
-static void camera_task(void *) {
-  jpeg_enc_config_t ec = DEFAULT_JPEG_ENC_CONFIG();
-  ec.width = W; ec.height = H;
-  ec.src_type = JPEG_PIXEL_FORMAT_YCbYCr;  // YUYV: the encoder's native input, no color conversion
-  ec.subsampling = JPEG_SUBSAMPLE_420;
-  ec.quality = cfg.quality;
-  ec.task_enable = true;                   // Huffman stage runs on the other core
-  ec.hfm_task_core = 0;
-  ec.hfm_task_priority = 5;
-  jpeg_enc_handle_t enc;
-  if (jpeg_enc_open(&ec, &enc) != JPEG_ERR_OK) {
-    Serial.println("jpeg_enc_open failed");
-    vTaskDelete(NULL);
-  }
-  int cur_q = cfg.quality;
-  uint8_t *out = (uint8_t *)heap_caps_malloc(JPG_MAX, MALLOC_CAP_SPIRAM);
+// ======================= tracker + encoder tasks =======================
+struct EncJob { camera_fb_t *fb; Ball ball; int64_t t0; };
+static QueueHandle_t enc_q;          // length 1: tracker -> encoder
+static volatile bool enc_busy = false;
 
+static void tracker_task(void *) {
   uint32_t win_start = millis(), win_frames = 0;
-  float cap_acc = 0, trk_acc = 0, enc_acc = 0;
+  float cap_acc = 0, trk_acc = 0;
   int64_t last = esp_timer_get_time();
+  Jitter jit;
+  float dist_ema = 0;
 
   while (true) {
     if (cam_paused) { delay(20); continue; }
     camera_fb_t *fb = esp_camera_fb_get();
     int64_t t0 = esp_timer_get_time();
-    if (!fb) { delay(5); continue; }
+    if (!fb) { delay(2); continue; }
     if (fb->width != W || fb->height != H || fb->format != PIXFORMAT_YUV422) {
       esp_camera_fb_return(fb);
       continue;
     }
+    jit.add(fb);
 
     Ball b = track(fb->buf);
-    static float dist_ema = 0;
     if (b.found) {
       b.diam_px = refine_diameter(fb->buf, b);
       float d = focal_px * BALL_MM / b.diam_px;  // pinhole model
@@ -216,36 +234,76 @@ static void camera_task(void *) {
     }
     int64_t t1 = esp_timer_get_time();
 
-    if (cfg.quality != cur_q) { cur_q = cfg.quality; jpeg_enc_set_quality(enc, cur_q); }
-    int out_len = 0;
-    jpeg_error_t err = jpeg_enc_process(enc, fb->buf, fb->len, out, JPG_MAX, &out_len);
-    esp_camera_fb_return(fb);
-    int64_t t2 = esp_timer_get_time();
+    xSemaphoreTake(frame_lock, portMAX_DELAY);
+    stats.ball = b;                  // latest telemetry: this is what a motor controller would read
+    xSemaphoreGive(frame_lock);
 
-    if (err == JPEG_ERR_OK) {
-      xSemaphoreTake(frame_lock, portMAX_DELAY);
-      memcpy(latest_jpg, out, out_len);
-      latest_len = out_len;
-      latest_t0 = t0;
-      latest_ball = b;
-      frame_id++;
-      stats.ball = b;
-      stats.jpg_len = out_len;
-      xSemaphoreGive(frame_lock);
-    } else {
-      stats.enc_errors++;
-    }
+    // Hand the frame to the encoder only if it is idle; never wait for it.
+    EncJob job = {fb, b, t0};
+    if (enc_busy || xQueueSend(enc_q, &job, 0) != pdTRUE) esp_camera_fb_return(fb);
 
-    cap_acc += (t0 - last) / 1000.0f; trk_acc += (t1 - t0) / 1000.0f; enc_acc += (t2 - t1) / 1000.0f;
-    last = t2;
+    cap_acc += (t0 - last) / 1000.0f; trk_acc += (t1 - t0) / 1000.0f;
+    last = esp_timer_get_time();
     win_frames++;
     uint32_t now = millis();
     if (now - win_start >= 1000) {
       stats.cam_fps = win_frames * 1000.0f / (now - win_start);
       stats.capture_ms = cap_acc / win_frames;  // time spent waiting for the sensor
       stats.track_ms = trk_acc / win_frames;
+      jit.publish();
+      win_frames = 0; cap_acc = trk_acc = 0; win_start = now;
+    }
+  }
+}
+
+static void encoder_task(void *) {
+  jpeg_enc_config_t ec = DEFAULT_JPEG_ENC_CONFIG();
+  ec.width = W; ec.height = H;
+  ec.src_type = JPEG_PIXEL_FORMAT_YCbYCr;  // YUYV: the encoder's native input, no color conversion
+  ec.subsampling = JPEG_SUBSAMPLE_420;
+  ec.quality = cfg.quality;
+  ec.task_enable = false;                  // stay on core 0; core 1 belongs to the tracker
+  jpeg_enc_handle_t enc;
+  if (jpeg_enc_open(&ec, &enc) != JPEG_ERR_OK) {
+    Serial.println("jpeg_enc_open failed");
+    vTaskDelete(NULL);
+  }
+  int cur_q = cfg.quality;
+  uint8_t *out = (uint8_t *)heap_caps_malloc(JPG_MAX, MALLOC_CAP_SPIRAM);
+  uint32_t win_start = millis(), win_frames = 0;
+  float enc_acc = 0;
+
+  while (true) {
+    EncJob job;
+    if (xQueueReceive(enc_q, &job, portMAX_DELAY) != pdTRUE) continue;
+    enc_busy = true;
+    int64_t ts = esp_timer_get_time();
+    if (cfg.quality != cur_q) { cur_q = cfg.quality; jpeg_enc_set_quality(enc, cur_q); }
+    int out_len = 0;
+    jpeg_error_t err = jpeg_enc_process(enc, job.fb->buf, job.fb->len, out, JPG_MAX, &out_len);
+    esp_camera_fb_return(job.fb);
+    enc_acc += (esp_timer_get_time() - ts) / 1000.0f;
+
+    if (err == JPEG_ERR_OK) {
+      xSemaphoreTake(frame_lock, portMAX_DELAY);
+      memcpy(latest_jpg, out, out_len);
+      latest_len = out_len;
+      latest_t0 = job.t0;
+      latest_ball = job.ball;        // detection that belongs to exactly this JPEG
+      frame_id++;
+      stats.jpg_len = out_len;
+      xSemaphoreGive(frame_lock);
+    } else {
+      stats.enc_errors++;
+    }
+    enc_busy = false;
+
+    win_frames++;
+    uint32_t now = millis();
+    if (now - win_start >= 1000) {
+      stats.enc_fps = win_frames * 1000.0f / (now - win_start);
       stats.encode_ms = enc_acc / win_frames;
-      win_frames = 0; cap_acc = trk_acc = enc_acc = 0; win_start = now;
+      win_frames = 0; enc_acc = 0; win_start = now;
     }
   }
 }
@@ -274,7 +332,7 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   #found{font-weight:600;margin-bottom:8px}
   .cal{margin-top:14px;color:#999}
   .cal input{width:4em;background:#222;color:#ddd;border:1px solid #444}
-  footer{text-align:center;color:#999;font:12px ui-monospace,monospace;margin:14px}
+  footer{text-align:center;color:#ccc;font:13px ui-monospace,monospace;margin:14px}
 </style></head>
 <body>
 <header><h1>esp32-tracker</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
@@ -283,9 +341,12 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
     <div class="big">
       <span>delay</span><b id="delay">–</b>
       <span>stream</span><b id="sfps">–</b>
-      <span>camera</span><b id="cfps">–</b>
+      <span>tracker</span><b id="cfps">–</b>
     </div>
     <div class="small">
+      <span>frame interval</span><span id="iv">–</span>
+      <span>dropped</span><span id="drops">–</span>
+      <span>encoder</span><span id="efps">–</span>
       <span>sensor wait</span><span id="wait">–</span>
       <span>track</span><span id="track">–</span>
       <span>encode</span><span id="enc">–</span>
@@ -312,7 +373,7 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
       <button id="calbtn">set</button><div id="calmsg"></div></div>
   </section>
 </main>
-<footer id="res">–</footer>
+<footer><span id="res">–</span> &nbsp; <button id="toggle">stop stream</button></footer>
 <script>
 // Everything visual happens here in the browser. The ESP32 only sends JPEG frames (each with an X-Ball header)
 // and a small /status JSON.
@@ -341,13 +402,12 @@ function zoneOf(b, W, H) {
   return [['top-left','top','top-right'],['left','inside','right'],['bottom-left','bottom','bottom-right']][row][col];
 }
 
-let drawn = 0;
+let drawn = 0, resText = '';
 function draw(bmp, ball) {
   const W = bmp.width, H = bmp.height;
-  if (canvas.width !== W || canvas.height !== H) {
-    canvas.width = W; canvas.height = H;
-    $('res').textContent = `${W}×${H} · ${W/gcd(W,H)}:${H/gcd(W,H)}`;
-  }
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  const r = `${W} × ${H} px · aspect ${W/gcd(W,H)}:${H/gcd(W,H)}`;
+  if (r !== resText) { resText = r; $('res').textContent = r; }
   ctx.drawImage(bmp, 0, 0);
   bmp.close();
   ctx.lineWidth = 1; ctx.strokeStyle = '#f00';
@@ -384,11 +444,20 @@ async function decodeLoop() {
   }
   decoding = false;
 }
+// Start/stop the video (telemetry keeps updating), e.g. to check tracker fps with no stream load.
+let running = true, abort = null, wake = null;
+$('toggle').onclick = () => {
+  running = !running;
+  $('toggle').textContent = running ? 'stop stream' : 'start stream';
+  if (running) { if (wake) wake(); } else if (abort) abort.abort();
+};
 async function stream() {
   const dec = new TextDecoder();
   for (;;) {
+    if (!running) { await new Promise(r => wake = r); wake = null; }
     try {
-      const resp = await fetch(host + ':81/feed', { cache: 'no-store' });
+      abort = new AbortController();
+      const resp = await fetch(host + ':81/feed', { cache: 'no-store', signal: abort.signal });
       if (!resp.ok) throw new Error('feed HTTP ' + resp.status);
       const reader = resp.body.getReader();
       let buf = new Uint8Array(0);
@@ -412,8 +481,8 @@ async function stream() {
         if (done) break;
         const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
       }
-    } catch (e) { showMsg('stream error: ' + e.message + ' (retrying)'); }
-    await new Promise(r => setTimeout(r, 1000));
+    } catch (e) { if (running) showMsg('stream error: ' + e.message + ' (retrying)'); }
+    if (running) await new Promise(r => setTimeout(r, 1000));
   }
 }
 function showMsg(t) {
@@ -437,6 +506,9 @@ async function poll() {
     $('delay').textContent = streaming ? `${s.delay_ms.toFixed(0)} ms` : '–';
     $('sfps').textContent = `${f1(fps)} fps`;
     $('cfps').textContent = `${f1(s.cam_fps)} fps`;
+    $('iv').textContent = `${f1(s.iv_avg_ms)} / max ${s.iv_max_ms.toFixed(0)} ms`;
+    $('drops').textContent = `${s.drops_win}/s · total ${s.drops_total}`;
+    $('efps').textContent = `${f1(s.enc_fps)} fps`;
     $('wait').textContent = `${f1(s.capture_ms)} ms`;
     $('track').textContent = `${f1(s.track_ms)} ms`;
     $('enc').textContent = `${f1(s.encode_ms)} ms`;
@@ -464,13 +536,15 @@ static esp_err_t status_handler(httpd_req_t *req) {
   Stats s = stats;
   xSemaphoreGive(frame_lock);
   snprintf(buf, sizeof(buf),
-           "{\"cam_fps\":%.2f,\"stream_fps\":%.2f,\"capture_ms\":%.2f,\"track_ms\":%.2f,\"encode_ms\":%.2f,"
+           "{\"psram_dma\":%s,\"cam_fps\":%.2f,\"enc_fps\":%.2f,\"stream_fps\":%.2f,\"capture_ms\":%.2f,\"track_ms\":%.2f,\"encode_ms\":%.2f,"
+           "\"iv_avg_ms\":%.1f,\"iv_max_ms\":%.1f,\"drops_win\":%u,\"drops_total\":%u,"
            "\"send_ms\":%.2f,\"delay_ms\":%.1f,\"stream_kbps\":%.1f,\"clients\":%d,\"rssi\":%d,\"sndbuf\":%d,"
            "\"jpg_len\":%d,\"frame\":%u,\"enc_errors\":%u,\"width\":%d,\"height\":%d,\"sensor_pid\":%u,"
            "\"focal_px\":%.2f,\"focal_calibrated\":%s,"
            "\"ball\":{\"found\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"pixels\":%d,\"diam_px\":%.1f,\"dist_mm\":%.0f},"
            "\"cfg\":{\"amin\":%d,\"amax\":%d,\"cmin\":%d,\"ymin\":%d,\"minpix\":%d,\"quality\":%d}}",
-           s.cam_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms,
+           esp_camera_get_psram_mode() ? "true" : "false", s.cam_fps, s.enc_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms,
+           s.iv_avg_ms, s.iv_max_ms, (unsigned)s.drops_win, (unsigned)s.drops_total,
            s.send_ms, s.delay_ms, s.stream_kbps, stream_clients, (int)WiFi.RSSI(), sndbuf_result,
            s.jpg_len, (unsigned)frame_id, (unsigned)s.enc_errors, W, H, sensor_pid,
            focal_px, focal_calibrated ? "true" : "false",
@@ -752,6 +826,12 @@ static bool init_camera() {
     Serial.printf("Camera init failed: 0x%x\n", err);
     return false;
   }
+  // PSRAM DMA mode: the camera DMA writes frames straight into PSRAM. Without it, a driver task on core 0
+  // (shared with Wi-Fi) copies every frame out of small internal DMA buffers, and Wi-Fi activity made it
+  // lose frames (13 / 48 / 158 drops per minute idle / polled / streaming). Re-inits the camera, so it runs
+  // before the sensor tuning below.
+  if (esp_camera_set_psram_mode(true) != ESP_OK) Serial.println("PSRAM DMA mode not available");
+  Serial.printf("Camera PSRAM DMA mode: %s\n", esp_camera_get_psram_mode() ? "on" : "off");
   sensor_t *s = esp_camera_sensor_get();
   sensor_pid = s->id.PID;
   if (sensor_pid == 0x9b) tune_gc0308(s);
@@ -788,7 +868,9 @@ void setup() {
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
   Serial.printf("Wi-Fi RSSI %d dBm, channel %d\n", WiFi.RSSI(), WiFi.channel());
 
-  xTaskCreatePinnedToCore(camera_task, "camera", 8192, NULL, 5, NULL, 1);
+  enc_q = xQueueCreate(1, sizeof(EncJob));
+  xTaskCreatePinnedToCore(tracker_task, "tracker", 8192, NULL, 10, NULL, 1);  // core 1: tracking only
+  xTaskCreatePinnedToCore(encoder_task, "encoder", 8192, NULL, 3, NULL, 0);   // core 0: best-effort JPEG
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   start_servers();
   Serial.printf("Ready: http://%s/  (or http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
@@ -796,8 +878,7 @@ void setup() {
 
 void loop() {
   delay(5000);
-  Serial.printf("cam %.1f fps | stream %.1f fps (%d) send %.1f delay %.0f ms | wait %.1f track %.1f enc %.1f ms | %d B | rssi %d | ball %s %.0f mm\n",
-                stats.cam_fps, stats.stream_fps, stream_clients, stats.send_ms, stats.delay_ms, stats.capture_ms,
-                stats.track_ms, stats.encode_ms, stats.jpg_len, (int)WiFi.RSSI(),
-                stats.ball.found ? "yes" : "no", stats.ball.dist_mm);
+  Serial.printf("track %.1f fps (max iv %.0f ms, drops %u) | enc %.1f fps %.1f ms | stream %.1f fps (%d) | ball %s %.0f mm\n",
+                stats.cam_fps, stats.iv_max_ms, (unsigned)stats.drops_total, stats.enc_fps, stats.encode_ms,
+                stats.stream_fps, stream_clients, stats.ball.found ? "yes" : "no", stats.ball.dist_mm);
 }
