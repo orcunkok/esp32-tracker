@@ -1,7 +1,8 @@
 // ESP32-S3 camera web server with a simple tennis-ball color tracker.
-//   http://<ip>/          viewer page (live fps, timings, tracker tuning)
-//   http://<ip>/status    JSON stats + ball position
-//   http://<ip>/config    set tracker/encoder params via query string
+//   http://<ip>/          viewer page (fps, delay, timings | stream | ball box, distance)
+//   http://<ip>/status    JSON stats + ball position/distance
+//   http://<ip>/config    debug: set tracker/encoder params via query string
+//   http://<ip>/calibrate?mm=500  hold the ball at 500 mm, sets focal length for distance
 //   http://<ip>/capture   latest JPEG
 //   http://<ip>:81/stream MJPEG stream
 //
@@ -10,6 +11,9 @@
 
 #include <WiFi.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
+#include "lwip/sockets.h"
+#include "esp_wifi.h"
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
@@ -23,6 +27,15 @@ static const int W = 320, H = 240;   // QVGA
 static const int STEP = 2;           // tracker samples every 2nd pixel -> 160x120 grid
 static const int GW = W / STEP, GH = H / STEP;
 static const size_t JPG_MAX = 64 * 1024;
+static const float BALL_MM = 65.5f;   // tennis ball diameter
+static const int LINE_L = W * 20 / 100, LINE_R = W - W * 20 / 100;  // red guide lines, 20% from the sides
+static const int MAX_STREAMS = 3;
+
+// Focal length in QVGA pixels. Default assumes a typical ~66 deg diagonal lens; /calibrate replaces it
+// with a measured value (stored in NVS).
+static Preferences prefs;
+static float focal_px = 307.0f;
+static bool focal_calibrated = false;
 
 // ---- tunables (changed live via /config) ----
 // Ball color is tested in the sensor's own YUV chroma plane: yel = 128-U (yellowness), red = V-128.
@@ -41,6 +54,7 @@ struct Config {
 struct Stats {
   float cam_fps, stream_fps;
   float capture_ms, track_ms, encode_ms;
+  float send_ms, delay_ms, stream_kbps;  // per frame on the stream: socket write time, capture->sent delay
   int jpg_len;
   uint32_t enc_errors;
   Ball ball;
@@ -49,6 +63,10 @@ struct Stats {
 static SemaphoreHandle_t frame_lock;
 static uint8_t *latest_jpg;      // PSRAM
 static size_t latest_len = 0;
+static int64_t latest_t0 = 0;    // capture time of latest frame (us)
+static volatile int stream_clients = 0;
+static volatile bool cam_paused = false;  // debug: /bench?pause=1
+static int sndbuf_result = 0;    // setsockopt(SO_SNDBUF) result, for diagnostics
 static volatile uint32_t frame_id = 0;
 static uint16_t sensor_pid = 0;
 
@@ -138,6 +156,40 @@ static Ball track(uint8_t *img) {
   return best;
 }
 
+// Re-measure the ball's diameter at full resolution around the coarse blob: count matching pixels per
+// column/row and take the span of columns/rows with >= 2 hits (ignores single-pixel noise).
+// max(width, height) is robust to a hand covering part of the ball or a bright specular spot.
+static float refine_diameter(const uint8_t *img, const Ball &b) {
+  static uint8_t colc[W], rowc[H];
+  memset(colc, 0, sizeof(colc)); memset(rowc, 0, sizeof(rowc));
+  int x0 = max(0, b.x - b.w / 2 - 4) & ~1, x1 = min(W - 1, b.x + b.w / 2 + 4);
+  int y0 = max(0, b.y - b.h / 2 - 4), y1 = min(H - 1, b.y + b.h / 2 + 4);
+  for (int y = y0; y <= y1; y++) {
+    const uint8_t *row = img + y * W * 2;
+    for (int x = x0; x <= x1; x++) {
+      const uint8_t *m = row + (x & ~1) * 2;
+      if (is_ball_color((x & 1) ? m[2] : m[0], m[1], m[3])) {
+        if (colc[x] < 255) colc[x]++;
+        if (rowc[y] < 255) rowc[y]++;
+      }
+    }
+  }
+  int cx0 = -1, cx1 = -1, ry0 = -1, ry1 = -1;
+  for (int x = x0; x <= x1; x++) if (colc[x] >= 2) { if (cx0 < 0) cx0 = x; cx1 = x; }
+  for (int y = y0; y <= y1; y++) if (rowc[y] >= 2) { if (ry0 < 0) ry0 = y; ry1 = y; }
+  if (cx0 < 0 || ry0 < 0) return max(b.w, b.h);
+  return max(cx1 - cx0 + 1, ry1 - ry0 + 1);
+}
+
+// Thin red vertical guide lines 20% in from the left and right edges (luma on 1 px, chroma on its pair).
+static void draw_guides(uint8_t *img) {
+  for (int y = 0; y < H; y++)
+    for (int x : {LINE_L, LINE_R}) {
+      uint8_t *m = img + (y * W + (x & ~1)) * 2;
+      m[(x & 1) ? 2 : 0] = 76; m[1] = 85; m[3] = 255;  // red in YUV
+    }
+}
+
 static void draw_ball(uint8_t *img, const Ball &b) {
   if (!b.found) return;
   const uint8_t Y = 150, U = 44, V = 21;  // bright green
@@ -172,6 +224,7 @@ static void camera_task(void *) {
   int64_t last = esp_timer_get_time();
 
   while (true) {
+    if (cam_paused) { delay(20); continue; }
     camera_fb_t *fb = esp_camera_fb_get();
     int64_t t0 = esp_timer_get_time();
     if (!fb) { delay(5); continue; }
@@ -181,6 +234,16 @@ static void camera_task(void *) {
     }
 
     Ball b = track(fb->buf);
+    static float dist_ema = 0;
+    if (b.found) {
+      b.diam_px = refine_diameter(fb->buf, b);
+      float d = focal_px * BALL_MM / b.diam_px;  // pinhole model
+      dist_ema = dist_ema == 0 ? d : dist_ema * 0.6f + d * 0.4f;
+      b.dist_mm = dist_ema;
+    } else {
+      dist_ema = 0;
+    }
+    draw_guides(fb->buf);
     draw_ball(fb->buf, b);
     int64_t t1 = esp_timer_get_time();
 
@@ -194,6 +257,7 @@ static void camera_task(void *) {
       xSemaphoreTake(frame_lock, portMAX_DELAY);
       memcpy(latest_jpg, out, out_len);
       latest_len = out_len;
+      latest_t0 = t0;
       frame_id++;
       stats.ball = b;
       stats.jpg_len = out_len;
@@ -221,29 +285,109 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>esp32-tracker</title>
 <style>
-  body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center}
-  h1{font-size:1rem;font-weight:500;margin:12px}
-  img{width:min(100vw,640px);background:#000}
-  #stats{font:13px ui-monospace,monospace;margin:8px;white-space:pre;text-align:center}
-  #ball{font-weight:600}
+  :root{--w:min(560px,92vw)}
+  body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif}
+  header{display:flex;gap:14px;align-items:center;justify-content:center;margin:10px}
+  h1{font-size:1rem;font-weight:500;margin:0}
   a{color:#8cf}
+  button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:4px;padding:3px 10px;cursor:pointer}
+  main{display:flex;flex-wrap:wrap;gap:18px;justify-content:center;align-items:flex-start;padding:0 10px}
+  .panel{width:210px;font:13px ui-monospace,monospace}
+  .big{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin-bottom:12px}
+  .big span:nth-child(odd){color:#999;align-self:end}
+  .big b{font-size:22px;font-weight:600;color:#fff}
+  .small{display:grid;grid-template-columns:auto 1fr;gap:3px 10px}
+  .small span:nth-child(odd){color:#999}
+  .small span:nth-child(even){text-align:right}
+  #view{position:relative;width:var(--w);height:calc(var(--w)*0.75);background:#000;overflow:hidden}
+  #s{position:absolute;left:50%;top:50%;width:var(--w);transform:translate(-50%,-50%)}
+  #found{font-weight:600;margin-bottom:8px}
+  .cal{margin-top:14px;color:#999}
+  .cal input{width:4em;background:#222;color:#ddd;border:1px solid #444}
 </style></head>
-<body><h1>esp32-tracker &middot; <a href="/capture" target="_blank">snapshot</a></h1>
-<img id="s" alt="stream">
-<div id="stats">connecting…</div>
-<div id="ball">ball: –</div>
+<body>
+<header><h1>esp32-tracker</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
+<main>
+  <section class="panel">
+    <div class="big">
+      <span>delay</span><b id="delay">–</b>
+      <span>stream</span><b id="sfps">–</b>
+      <span>camera</span><b id="cfps">–</b>
+    </div>
+    <div class="small">
+      <span>sensor wait</span><span id="wait">–</span>
+      <span>track</span><span id="track">–</span>
+      <span>encode</span><span id="enc">–</span>
+      <span>send</span><span id="send">–</span>
+      <span>frame</span><span id="kb">–</span>
+      <span>throughput</span><span id="kbps">–</span>
+      <span>wifi rssi</span><span id="rssi">–</span>
+      <span>viewers</span><span id="clients">–</span>
+    </div>
+  </section>
+  <div id="view"><img id="s" alt="stream"></div>
+  <section class="panel">
+    <div id="found">ball: –</div>
+    <div class="big">
+      <span>distance</span><b id="dist">–</b>
+    </div>
+    <div class="small">
+      <span>bbox</span><span id="bbox">–</span>
+      <span>diameter</span><span id="diam">–</span>
+      <span>center</span><span id="center">–</span>
+      <span>zone</span><span id="zone">–</span>
+      <span>blob cells</span><span id="cells">–</span>
+      <span>focal</span><span id="focal">–</span>
+    </div>
+    <div class="cal">calibrate: hold ball at <input id="calmm" type="number" value="500"> mm
+      <button id="calbtn">set</button><div id="calmsg"></div></div>
+  </section>
+</main>
 <script>
-document.getElementById('s').src = location.protocol + '//' + location.hostname + ':81/stream';
+const $ = id => document.getElementById(id);
+const img = $('s'), view = $('view');
+img.src = location.protocol + '//' + location.hostname + ':81/stream';
+// Debug rotation: browser-only, not saved.
+let rot = 0;
+$('rot').onclick = () => {
+  rot = (rot + 90) % 360;
+  $('rot').textContent = `rotate ${rot}°`;
+  const side = rot % 180 !== 0;
+  view.style.width = side ? 'calc(var(--w)*0.75)' : '';
+  view.style.height = side ? 'var(--w)' : '';
+  img.style.transform = `translate(-50%,-50%) rotate(${rot}deg)`;
+};
+$('calbtn').onclick = async () => {
+  const r = await (await fetch('/calibrate?mm=' + $('calmm').value)).json();
+  $('calmsg').textContent = r.ok ? `focal = ${r.focal_px.toFixed(1)} px (saved)` : 'no ball in view';
+};
+const f1 = v => v.toFixed(1);
 async function poll(){
   try{
     const s = await (await fetch('/status')).json();
-    document.getElementById('stats').textContent =
-      `camera ${s.cam_fps.toFixed(1)} fps · stream ${s.stream_fps.toFixed(1)} fps\n`+
-      `sensor wait ${s.capture_ms.toFixed(1)} ms · track ${s.track_ms.toFixed(1)} ms · encode ${s.encode_ms.toFixed(1)} ms · ${(s.jpg_len/1024).toFixed(1)} KB`;
+    const streaming = s.clients > 0;
+    $('delay').textContent = streaming ? `${s.delay_ms.toFixed(0)} ms` : '–';
+    $('sfps').textContent = streaming ? `${f1(s.stream_fps)} fps` : '–';
+    $('cfps').textContent = `${f1(s.cam_fps)} fps`;
+    $('wait').textContent = `${f1(s.capture_ms)} ms`;
+    $('track').textContent = `${f1(s.track_ms)} ms`;
+    $('enc').textContent = `${f1(s.encode_ms)} ms`;
+    $('send').textContent = streaming ? `${f1(s.send_ms)} ms` : '–';
+    $('kb').textContent = `${f1(s.jpg_len/1024)} KB`;
+    $('kbps').textContent = streaming ? `${s.stream_kbps.toFixed(0)} KB/s` : '–';
+    $('rssi').textContent = `${s.rssi} dBm`;
+    $('clients').textContent = s.clients;
     const b = s.ball;
-    document.getElementById('ball').textContent = b.found ? `ball: x=${b.x} y=${b.y} size=${b.w}×${b.h}` : 'ball: not found';
-  }catch(e){ document.getElementById('stats').textContent = 'status error'; }
-  setTimeout(poll, 300);
+    $('found').textContent = b.found ? 'ball: tracking' : 'ball: not found';
+    $('dist').textContent = b.found ? `${(b.dist_mm/10).toFixed(1)} cm` : '–';
+    $('bbox').textContent = b.found ? `${b.w}×${b.h} px` : '–';
+    $('diam').textContent = b.found ? `${f1(b.diam_px)} px` : '–';
+    $('center').textContent = b.found ? `${b.x}, ${b.y}` : '–';
+    $('zone').textContent = b.found ? b.zone : '–';
+    $('cells').textContent = b.found ? b.pixels : '–';
+    $('focal').textContent = `${f1(s.focal_px)} px${s.focal_calibrated ? '' : ' (default)'}`;
+  }catch(e){ $('found').textContent = 'status error'; }
+  setTimeout(poll, 250);
 }
 poll();
 </script>
@@ -254,22 +398,78 @@ static esp_err_t index_handler(httpd_req_t *req) {
   return httpd_resp_send(req, INDEX_HTML, sizeof(INDEX_HTML) - 1);
 }
 
+static const char *zone_of(const Ball &b) {
+  return b.x < LINE_L ? "left" : b.x > LINE_R ? "right" : "center";
+}
+
 static esp_err_t status_handler(httpd_req_t *req) {
-  char buf[512];
+  char buf[900];
   xSemaphoreTake(frame_lock, portMAX_DELAY);
   Stats s = stats;
   xSemaphoreGive(frame_lock);
   snprintf(buf, sizeof(buf),
            "{\"cam_fps\":%.2f,\"stream_fps\":%.2f,\"capture_ms\":%.2f,\"track_ms\":%.2f,\"encode_ms\":%.2f,"
+           "\"send_ms\":%.2f,\"delay_ms\":%.1f,\"stream_kbps\":%.1f,\"clients\":%d,\"rssi\":%d,\"sndbuf\":%d,"
            "\"jpg_len\":%d,\"frame\":%u,\"enc_errors\":%u,\"width\":%d,\"height\":%d,\"sensor_pid\":%u,"
-           "\"ball\":{\"found\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"pixels\":%d},"
+           "\"focal_px\":%.2f,\"focal_calibrated\":%s,"
+           "\"ball\":{\"found\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"pixels\":%d,\"diam_px\":%.1f,\"dist_mm\":%.0f,\"zone\":\"%s\"},"
            "\"cfg\":{\"amin\":%d,\"amax\":%d,\"cmin\":%d,\"ymin\":%d,\"minpix\":%d,\"quality\":%d,\"mask\":%d}}",
-           s.cam_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms, s.jpg_len, (unsigned)frame_id, (unsigned)s.enc_errors, W, H, sensor_pid,
+           s.cam_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms,
+           s.send_ms, s.delay_ms, s.stream_kbps, stream_clients, (int)WiFi.RSSI(), sndbuf_result,
+           s.jpg_len, (unsigned)frame_id, (unsigned)s.enc_errors, W, H, sensor_pid,
+           focal_px, focal_calibrated ? "true" : "false",
            s.ball.found ? "true" : "false", s.ball.x, s.ball.y, s.ball.w, s.ball.h, s.ball.pixels,
+           s.ball.diam_px, s.ball.dist_mm, zone_of(s.ball),
            cfg.amin, cfg.amax, cfg.cmin, cfg.ymin, cfg.minpix, cfg.quality, cfg.mask ? 1 : 0);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_sendstr(req, buf);
+}
+
+// Debug: /bench?kb=1024 streams kb of static RAM data, to measure raw TCP throughput without the camera path.
+static esp_err_t bench_handler(httpd_req_t *req) {
+  static uint8_t blk[4096];
+  char q[24], v[8];
+  int kb = 1024;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && httpd_query_key_value(q, "kb", v, sizeof(v)) == ESP_OK)
+    kb = constrain(atoi(v), 1, 8192);
+  if (httpd_query_key_value(q, "pause", v, sizeof(v)) == ESP_OK) { cam_paused = atoi(v) != 0; kb = 0; }
+  if (httpd_query_key_value(q, "ps", v, sizeof(v)) == ESP_OK) { esp_wifi_set_ps((wifi_ps_type_t)atoi(v)); kb = 0; }
+  if (kb == 0) {
+    wifi_ps_type_t ps; esp_wifi_get_ps(&ps);
+    char out[64]; snprintf(out, sizeof(out), "{\"paused\":%d,\"ps\":%d}", cam_paused, (int)ps);
+    return httpd_resp_sendstr(req, out);
+  }
+  int one = 1;
+  setsockopt(httpd_req_to_sockfd(req), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  httpd_resp_set_type(req, "application/octet-stream");
+  int64_t t = esp_timer_get_time();
+  for (int i = 0; i < kb / 4; i++)
+    if (httpd_resp_send_chunk(req, (const char *)blk, sizeof(blk)) != ESP_OK) return ESP_FAIL;
+  httpd_resp_send_chunk(req, NULL, 0);
+  Serial.printf("bench: %d KB in %.0f ms\n", kb, (esp_timer_get_time() - t) / 1000.0);
+  return ESP_OK;
+}
+
+// /calibrate?mm=500 : with the ball held at a known distance, focal = diameter_px * distance / ball_size.
+static esp_err_t calibrate_handler(httpd_req_t *req) {
+  char q[32], v[12], out[96];
+  int mm = 0;
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && httpd_query_key_value(q, "mm", v, sizeof(v)) == ESP_OK)
+    mm = atoi(v);
+  xSemaphoreTake(frame_lock, portMAX_DELAY);
+  Ball b = stats.ball;
+  xSemaphoreGive(frame_lock);
+  bool ok = b.found && b.diam_px > 2 && mm >= 50 && mm <= 10000;
+  if (ok) {
+    focal_px = b.diam_px * mm / BALL_MM;
+    focal_calibrated = true;
+    prefs.putFloat("focal_px", focal_px);
+  }
+  snprintf(out, sizeof(out), "{\"ok\":%s,\"focal_px\":%.2f,\"diam_px\":%.1f}", ok ? "true" : "false", focal_px, b.diam_px);
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_sendstr(req, out);
 }
 
 static void cfg_int(const char *q, const char *key, volatile int &dst, int lo, int hi) {
@@ -310,11 +510,12 @@ static esp_err_t reg_handler(httpd_req_t *req) {
 }
 
 // Copies the newest JPEG (waiting for one newer than `seen`) into buf.
-static size_t copy_latest(uint8_t *buf, uint32_t &seen) {
-  while (frame_id == seen) vTaskDelay(pdMS_TO_TICKS(2));
+static size_t copy_latest(uint8_t *buf, uint32_t &seen, int64_t *t0 = NULL) {
+  while (frame_id == seen) vTaskDelay(pdMS_TO_TICKS(1));
   xSemaphoreTake(frame_lock, portMAX_DELAY);
   size_t len = latest_len;
   memcpy(buf, latest_jpg, len);
+  if (t0) *t0 = latest_t0;
   seen = frame_id;
   xSemaphoreGive(frame_lock);
   return len;
@@ -333,36 +534,86 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   return res;
 }
 
-#define PART_BOUNDARY "frame"
-static const char *STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
-static const char *STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char *STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+// ---- MJPEG stream ----
+// The Arduino core's lwIP is built with a 5.7 KB TCP send buffer (4 segments), so throughput is roughly
+// 5.7 KB / round-trip time. To keep RTT low each frame goes out in ONE write (part header + JPEG + CRLF)
+// with TCP_NODELAY, instead of three small chunked writes that can stall on Nagle / delayed ACK.
+// Each viewer gets its own task (async request), so one open stream no longer blocks other clients.
+static const char *STREAM_HDR =
+  "HTTP/1.1 200 OK\r\n"
+  "Content-Type: multipart/x-mixed-replace;boundary=frame\r\n"
+  "Access-Control-Allow-Origin: *\r\n"
+  "Cache-Control: no-cache\r\n"
+  "Connection: close\r\n\r\n";
+static const int PART_RESERVE = 96;
 
-static esp_err_t stream_handler(httpd_req_t *req) {
-  uint8_t *buf = (uint8_t *)heap_caps_malloc(JPG_MAX, MALLOC_CAP_SPIRAM);
-  if (!buf) { httpd_resp_send_500(req); return ESP_FAIL; }
-  httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+static bool send_all(httpd_req_t *req, const uint8_t *p, size_t len) {
+  while (len) {
+    int n = httpd_send(req, (const char *)p, len);
+    if (n <= 0) return false;
+    p += n; len -= n;
+  }
+  return true;
+}
 
-  char part[64];
-  uint32_t seen = 0, win_frames = 0, win_start = millis();
-  esp_err_t res = ESP_OK;
-  while (res == ESP_OK) {
-    size_t len = copy_latest(buf, seen);
-    size_t hlen = snprintf(part, sizeof(part), STREAM_PART, (unsigned)len);
-    res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
-    if (res == ESP_OK) res = httpd_resp_send_chunk(req, part, hlen);
-    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)buf, len);
-    win_frames++;
+static void stream_task(void *arg) {
+  httpd_req_t *req = (httpd_req_t *)arg;
+  int fd = httpd_req_to_sockfd(req);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  int sb = 32 * 1024;
+  sndbuf_result = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(PART_RESERVE + JPG_MAX + 2, MALLOC_CAP_SPIRAM);
+  bool ok = buf && send_all(req, (const uint8_t *)STREAM_HDR, strlen(STREAM_HDR));
+  uint32_t seen = 0, win_frames = 0, win_bytes = 0, win_start = millis();
+  float send_acc = 0, delay_acc = 0;
+  while (ok) {
+    int64_t t0;
+    uint8_t *jpg = buf + PART_RESERVE;
+    size_t len = copy_latest(jpg, seen, &t0);
+    char part[PART_RESERVE];
+    int hlen = snprintf(part, sizeof(part), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)len);
+    memcpy(jpg - hlen, part, hlen);
+    jpg[len] = '\r'; jpg[len + 1] = '\n';
+    int64_t ts = esp_timer_get_time();
+    ok = send_all(req, jpg - hlen, hlen + len + 2);
+    int64_t te = esp_timer_get_time();
+    send_acc += (te - ts) / 1000.0f;
+    delay_acc += (te - t0) / 1000.0f;
+    win_frames++; win_bytes += len;
     uint32_t now = millis();
     if (now - win_start >= 1000) {
       stats.stream_fps = win_frames * 1000.0f / (now - win_start);
-      win_frames = 0; win_start = now;
+      stats.stream_kbps = win_bytes / 1.024f / (now - win_start);
+      stats.send_ms = send_acc / win_frames;
+      stats.delay_ms = delay_acc / win_frames;
+      win_frames = win_bytes = 0; send_acc = delay_acc = 0; win_start = now;
     }
   }
-  stats.stream_fps = 0;
   free(buf);
-  return res;
+  stream_clients--;
+  if (stream_clients == 0) stats.stream_fps = 0;
+  httpd_handle_t hd = req->handle;
+  httpd_req_async_handler_complete(req);
+  httpd_sess_trigger_close(hd, fd);
+  vTaskDelete(NULL);
+}
+
+static esp_err_t stream_handler(httpd_req_t *req) {
+  if (stream_clients >= MAX_STREAMS) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    return httpd_resp_sendstr(req, "too many viewers");
+  }
+  httpd_req_t *copy;
+  if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) return ESP_FAIL;
+  stream_clients++;
+  if (xTaskCreatePinnedToCore(stream_task, "stream", 4096, copy, 4, NULL, 0) != pdPASS) {
+    stream_clients--;
+    httpd_req_async_handler_complete(copy);
+    return ESP_FAIL;
+  }
+  return ESP_OK;
 }
 
 static void start_servers() {
@@ -375,6 +626,8 @@ static void start_servers() {
     {.uri = "/config", .method = HTTP_GET, .handler = config_handler, .user_ctx = NULL},
     {.uri = "/capture", .method = HTTP_GET, .handler = capture_handler, .user_ctx = NULL},
     {.uri = "/reg", .method = HTTP_GET, .handler = reg_handler, .user_ctx = NULL},
+    {.uri = "/calibrate", .method = HTTP_GET, .handler = calibrate_handler, .user_ctx = NULL},
+    {.uri = "/bench", .method = HTTP_GET, .handler = bench_handler, .user_ctx = NULL},
   };
   if (httpd_start(&web_httpd, &config) == ESP_OK)
     for (auto &u : uris) httpd_register_uri_handler(web_httpd, &u);
@@ -382,6 +635,7 @@ static void start_servers() {
   // Stream on its own server so a long-lived stream doesn't block the page.
   config.server_port = 81;
   config.ctrl_port = 32769;
+  config.lru_purge_enable = true;
   httpd_uri_t stream_uri = {.uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL};
   if (httpd_start(&stream_httpd, &config) == ESP_OK) httpd_register_uri_handler(stream_httpd, &stream_uri);
 }
@@ -441,6 +695,10 @@ void setup() {
   delay(500);
   Serial.println("\nesp32-tracker starting");
 
+  prefs.begin("tracker", false);
+  if (prefs.isKey("focal_px")) { focal_px = prefs.getFloat("focal_px", focal_px); focal_calibrated = true; }
+  Serial.printf("Focal length %.1f px (%s)\n", focal_px, focal_calibrated ? "calibrated" : "default");
+
   frame_lock = xSemaphoreCreateMutex();
   latest_jpg = (uint8_t *)heap_caps_malloc(JPG_MAX, MALLOC_CAP_SPIRAM);
   mask_buf = (uint8_t *)heap_caps_malloc(GW * GH, MALLOC_CAP_INTERNAL);
@@ -458,6 +716,8 @@ void setup() {
   Serial.printf("Connecting to Wi-Fi \"%s\"", WIFI_SSID);
   while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
   Serial.println();
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  Serial.printf("Wi-Fi RSSI %d dBm, channel %d\n", WiFi.RSSI(), WiFi.channel());
 
   xTaskCreatePinnedToCore(camera_task, "camera", 8192, NULL, 5, NULL, 1);
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
@@ -467,7 +727,8 @@ void setup() {
 
 void loop() {
   delay(5000);
-  Serial.printf("cam %.1f fps | stream %.1f fps | wait %.1f track %.1f enc %.1f ms | %d B | ball %s %d,%d\n",
-                stats.cam_fps, stats.stream_fps, stats.capture_ms, stats.track_ms, stats.encode_ms, stats.jpg_len,
-                stats.ball.found ? "yes" : "no", stats.ball.x, stats.ball.y);
+  Serial.printf("cam %.1f fps | stream %.1f fps (%d) send %.1f delay %.0f ms | wait %.1f track %.1f enc %.1f ms | %d B | rssi %d | ball %s %.0f mm\n",
+                stats.cam_fps, stats.stream_fps, stream_clients, stats.send_ms, stats.delay_ms, stats.capture_ms,
+                stats.track_ms, stats.encode_ms, stats.jpg_len, (int)WiFi.RSSI(),
+                stats.ball.found ? "yes" : "no", stats.ball.dist_mm);
 }

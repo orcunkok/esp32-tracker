@@ -2,9 +2,11 @@
 
 ESP32-S3 camera web server with a simple tennis-ball color tracker.
 
-- `http://<ip>/` – viewer: live stream, camera/stream fps, per-stage timings, ball position
+- `http://<ip>/` – viewer: left = delay, stream/camera fps, stage timings, Wi-Fi; middle = stream (+ debug rotate button, not saved); right = ball box, diameter, distance, zone, calibration
 - `http://<ip>:81/stream` – MJPEG stream (ball box drawn in green)
-- `http://<ip>/status` – JSON: fps, timings, frame counter, encode errors, ball `{found,x,y,w,h,pixels}`, current config
+- `http://<ip>/status` – JSON: fps, timings, delay, throughput, RSSI, ball `{found,x,y,w,h,pixels,diam_px,dist_mm,zone}`, focal length
+- `http://<ip>/calibrate?mm=500` – hold the ball at a known distance; sets the focal length (saved in NVS)
+- `http://<ip>/bench?kb=1024` – debug: raw TCP throughput test (`?pause=1/0` pauses camera, `?ps=0` sets Wi-Fi power save)
 - `http://<ip>/config?amin=-40&amax=20&cmin=20&ymin=60&minpix=12&quality=80&mask=1` – debug: tune tracker live, `mask=1` paints matches magenta
 - `http://<ip>/capture` – latest JPEG
 - `http://<ip>/reg?addr=0x01[&val=..]` – debug: read/write sensor registers
@@ -69,6 +71,30 @@ It can be reduced, not removed, in firmware:
   Other useful registers: `0xb1/0xb2` Cb/Cr saturation (0x20 = 1.0, driver sets 0x40), `0xb3` contrast,
   `0xb5` luma offset, `0x77/0x78` edge enhancement, `0xd4` current average luma (read-only).
 - If the image is soft everywhere, the lens may be out of focus: these modules focus by rotating the lens barrel.
+
+## Overlay
+
+Thin red guide lines 20 % in from the left and right edges (x = 64 and 256); `zone` in `/status` is `left` / `center` / `right`.
+
+## Ball distance
+
+Pinhole model: `distance = focal_px × 65.5 mm / diameter_px`. The diameter is re-measured at full resolution
+around the blob (span of columns/rows with ≥ 2 ball-colored pixels; `max(width, height)` so a partly covered ball
+still measures right) and the distance is smoothed (EMA 0.4).
+The focal length defaults to 307 px (typical 66° diagonal lens at QVGA). **Calibrate once**: hold the ball at e.g. 50 cm,
+press *set* in the viewer (or `/calibrate?mm=500`). Resolution limits accuracy at range: at 3 m the ball is only ~7 px wide.
+
+## Stream throughput (why stream fps < camera fps)
+
+Measured: the camera produces 20–25 fps, but the stream reaches ~5–10 fps at ~120–230 KB/s.
+- The Arduino core's lwIP is compiled with `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5744` (4 segments); `SO_SNDBUF` is unimplemented,
+  so a socket can never have more than 5.7 KB unacknowledged → throughput ≈ 5.7 KB / RTT.
+- RTT to the board over 2.4 GHz is 5–70 ms (router: ~2.8 ms; the Mac is on 5 GHz). RSSI is fine (−48 dBm), power save is off,
+  and pausing the camera doesn't change it → it's the radio link + tiny TCP window, not CPU.
+- Raw TCP test (`/bench`) with no camera involved: ~120–145 KB/s.
+- Mitigations done: one socket write per frame, `TCP_NODELAY`, one task per viewer (multiple viewers no longer block each other).
+- Frame size vs fps (single viewer): q80 23 KB, q70 19 KB, q60 16 KB, q50 14 KB — only modest gains, link is noisy.
+- Real fix: rebuild the framework with a larger TCP send buffer/window (e.g. PlatformIO + pioarduino `custom_sdkconfig`).
 
 ## Tennis-ball tracker
 
