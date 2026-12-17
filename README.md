@@ -2,13 +2,13 @@
 
 ESP32-S3 camera web server with a simple tennis-ball color tracker.
 
-- `http://<ip>/` – viewer: left = delay, stream/camera fps, stage timings, Wi-Fi; middle = stream (+ debug rotate button, not saved); right = ball box, diameter, distance, zone, calibration; bottom = image format, compression and live sensor state
-- `http://<ip>:81/stream` – MJPEG stream (ball box drawn in green)
+- `http://<ip>/` – viewer: left = delay, stream/camera fps, stage timings, Wi-Fi; middle = stream (+ debug rotate button, not saved); right = ball box, diameter, distance, zone, calibration; bottom = resolution and aspect ratio. **All drawing happens in the browser** (canvas): the ESP32 sends only clean JPEG frames plus telemetry
+- `http://<ip>:81/stream` – MJPEG stream of clean frames; every part carries that frame's detection:
+  `X-Ball: found x y w h diam_px dist_mm cells` (the viewer parses the multipart stream with `fetch` so overlays stay in sync)
 - `http://<ip>/status` – JSON: fps, timings, delay, throughput, RSSI, ball `{found,x,y,w,h,pixels,diam_px,dist_mm,zone}`, focal length
-- `http://<ip>/info` – JSON: resolution, aspect, pixel format, JPEG quality/subsampling/size/bpp, XCLK, blanking, row time, frame period, AE target, luma, exposure, gain, saturation, contrast
 - `http://<ip>/calibrate?mm=500` – hold the ball at a known distance; sets the focal length (saved in NVS)
 - `http://<ip>/bench?kb=1024` – debug: raw TCP throughput test (`?pause=1/0` pauses camera, `?ps=0` sets Wi-Fi power save)
-- `http://<ip>/config?amin=-40&amax=20&cmin=20&ymin=60&minpix=12&quality=80&mask=1` – debug: tune tracker live, `mask=1` paints matches magenta
+- `http://<ip>/config?amin=-40&amax=20&cmin=20&ymin=60&minpix=12&quality=80` – debug: tune tracker live
 - `http://<ip>/capture` – latest JPEG
 - `http://<ip>/reg?addr=0x01[&val=..]` – debug: read/write sensor registers
 
@@ -75,8 +75,9 @@ It can be reduced, not removed, in firmware:
 
 ## Overlay
 
-Thin red guide box 10 % in from every side: 10 % of the width left/right (x = 32, 288), 10 % of the height top/bottom (y = 24, 216).
-`zone` in `/status` is `inside`, or the edge(s) the ball center is past: `left`, `top`, `bottom-right`, …
+Drawn by the browser, not the ESP32: a thin red guide box 10 % of the width/height in from every side, the green ball box and
+crosshair from the frame's `X-Ball` data. The viewer also computes `zone` (`inside`, or the edge(s) the ball center is past),
+the drawn fps, rotation (debug only, not saved) and the resolution/aspect footer.
 
 ## Ball distance
 
@@ -111,7 +112,6 @@ Then:
 2. **Blobs**: connected components; a blob must be ≥ `minpix` cells, fill ≥ 50 % of its box and have aspect ≤ 1.6.
 3. **Scoring**: `cells × fill%` — the biggest *round* blob wins, not just the biggest.
 
-Use `/config?mask=1` to see what the color rule matches (dark magenta = kept after erosion, light = removed).
 
 ## Setup
 

@@ -1,10 +1,10 @@
 // ESP32-S3 camera web server with a simple tennis-ball color tracker.
-//   http://<ip>/          viewer page (fps, delay, timings | stream | ball box, distance)
+//   http://<ip>/          viewer page (static; all drawing/overlays happen in the browser)
 //   http://<ip>/status    JSON stats + ball position/distance
 //   http://<ip>/config    debug: set tracker/encoder params via query string
 //   http://<ip>/calibrate?mm=500  hold the ball at 500 mm, sets focal length for distance
 //   http://<ip>/capture   latest JPEG
-//   http://<ip>:81/stream MJPEG stream
+//   http://<ip>:81/stream MJPEG stream; each part carries an "X-Ball:" header with that frame's detection
 //
 // Pipeline (camera task, core 1): capture YUV422 -> track ball -> draw overlay -> JPEG (esp_new_jpeg)
 // -> publish. HTTP handlers only copy out the latest JPEG, so streaming never stalls capture.
@@ -28,9 +28,6 @@ static const int STEP = 2;           // tracker samples every 2nd pixel -> 160x1
 static const int GW = W / STEP, GH = H / STEP;
 static const size_t JPG_MAX = 64 * 1024;
 static const float BALL_MM = 65.5f;   // tennis ball diameter
-// Red guide box, 10% in from every side (x 32..288, y 24..216 at QVGA).
-static const int BOX_L = W * 10 / 100, BOX_R = W - W * 10 / 100;
-static const int BOX_T = H * 10 / 100, BOX_B = H - H * 10 / 100;
 static const int MAX_STREAMS = 3;
 static const int XCLK_HZ = 20000000;
 static const int FB_COUNT = 3;
@@ -52,7 +49,6 @@ struct Config {
   volatile int ymin = 60;              // min luma
   volatile int minpix = 12;            // min blob size in grid cells (after erosion)
   volatile int quality = 80;           // JPEG quality
-  volatile bool mask = false;          // debug: paint matched cells magenta
 } cfg;
 
 // ---- shared state ----
@@ -69,6 +65,7 @@ static SemaphoreHandle_t frame_lock;
 static uint8_t *latest_jpg;      // PSRAM
 static size_t latest_len = 0;
 static int64_t latest_t0 = 0;    // capture time of latest frame (us)
+static Ball latest_ball = {};    // detection for the latest frame
 static volatile int stream_clients = 0;
 static volatile bool cam_paused = false;  // debug: /bench?pause=1
 static int sndbuf_result = 0;    // setsockopt(SO_SNDBUF) result, for diagnostics
@@ -97,17 +94,7 @@ static inline bool is_ball_color(int y, int u, int v) {
   return red * 1000 >= yel * tan_amin && red * 1000 <= yel * tan_amax;
 }
 
-// Paint one 2x2 cell (one macropixel wide) with a YUV color.
-static inline void paint_cell(uint8_t *img, int gx, int gy, uint8_t Y, uint8_t U, uint8_t V) {
-  if (gx < 0 || gy < 0 || gx >= GW || gy >= GH) return;
-  YuvLayout L = layout();
-  for (int dy = 0; dy < STEP; dy++) {
-    uint8_t *m = img + ((gy * STEP + dy) * W + gx * STEP) * 2;
-    m[L.y0] = Y; m[L.y1] = Y; m[L.u] = U; m[L.v] = V;
-  }
-}
-
-static Ball track(uint8_t *img) {
+static Ball track(const uint8_t *img) {
   YuvLayout L = layout();
   update_angle_cache();
   // 1. color mask on a 160x120 grid (one macropixel per cell, every 2nd row)
@@ -126,9 +113,6 @@ static Ball track(uint8_t *img) {
       int i = gy * GW + gx;
       if (mask_buf[i] && mask_buf[i - 1] + mask_buf[i + 1] + mask_buf[i - GW] + mask_buf[i + GW] >= 3) ero_buf[i] = 1;
     }
-  if (cfg.mask)
-    for (int i = 0; i < GW * GH; i++)
-      if (mask_buf[i]) paint_cell(img, i % GW, i / GW, ero_buf[i] ? 105 : 160, 212, 235);  // magenta
 
   // 3. connected blobs; keep the most ball-like one
   Ball best = {false, 0, 0, 0, 0, 0};
@@ -186,28 +170,6 @@ static float refine_diameter(const uint8_t *img, const Ball &b) {
   return max(cx1 - cx0 + 1, ry1 - ry0 + 1);
 }
 
-// Thin red guide box 10% in from every side. In YUYV two pixels share chroma, so vertical edges set luma on
-// 1 px and chroma on its pair; horizontal edges are 1 row.
-static inline void red_px(uint8_t *img, int x, int y) {
-  uint8_t *m = img + (y * W + (x & ~1)) * 2;
-  m[(x & 1) ? 2 : 0] = 76; m[1] = 85; m[3] = 255;  // red in YUV
-}
-static void draw_guides(uint8_t *img) {
-  for (int y = BOX_T; y <= BOX_B; y++) { red_px(img, BOX_L, y); red_px(img, BOX_R, y); }
-  for (int x = BOX_L; x <= BOX_R; x++) { red_px(img, x, BOX_T); red_px(img, x, BOX_B); }
-}
-
-static void draw_ball(uint8_t *img, const Ball &b) {
-  if (!b.found) return;
-  const uint8_t Y = 150, U = 44, V = 21;  // bright green
-  int gx0 = (b.x - b.w / 2) / STEP, gx1 = (b.x + b.w / 2) / STEP;
-  int gy0 = (b.y - b.h / 2) / STEP, gy1 = (b.y + b.h / 2) / STEP;
-  for (int gx = gx0; gx <= gx1; gx++) { paint_cell(img, gx, gy0, Y, U, V); paint_cell(img, gx, gy1, Y, U, V); }
-  for (int gy = gy0; gy <= gy1; gy++) { paint_cell(img, gx0, gy, Y, U, V); paint_cell(img, gx1, gy, Y, U, V); }
-  int cx = b.x / STEP, cy = b.y / STEP;
-  for (int d = -2; d <= 2; d++) { paint_cell(img, cx + d, cy, Y, U, V); paint_cell(img, cx, cy + d, Y, U, V); }
-}
-
 // ======================= camera task =======================
 static void camera_task(void *) {
   jpeg_enc_config_t ec = DEFAULT_JPEG_ENC_CONFIG();
@@ -250,8 +212,6 @@ static void camera_task(void *) {
     } else {
       dist_ema = 0;
     }
-    draw_guides(fb->buf);
-    draw_ball(fb->buf, b);
     int64_t t1 = esp_timer_get_time();
 
     if (cfg.quality != cur_q) { cur_q = cfg.quality; jpeg_enc_set_quality(enc, cur_q); }
@@ -265,6 +225,7 @@ static void camera_task(void *) {
       memcpy(latest_jpg, out, out_len);
       latest_len = out_len;
       latest_t0 = t0;
+      latest_ball = b;
       frame_id++;
       stats.ball = b;
       stats.jpg_len = out_len;
@@ -307,15 +268,11 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   .small span:nth-child(odd){color:#999}
   .small span:nth-child(even){text-align:right}
   #view{position:relative;width:var(--w);height:calc(var(--w)*0.75);background:#000;overflow:hidden}
-  #s{position:absolute;left:50%;top:50%;width:var(--w);transform:translate(-50%,-50%)}
+  #c{position:absolute;left:50%;top:50%;width:var(--w);transform:translate(-50%,-50%)}
   #found{font-weight:600;margin-bottom:8px}
   .cal{margin-top:14px;color:#999}
   .cal input{width:4em;background:#222;color:#ddd;border:1px solid #444}
-  #info{max-width:1040px;margin:18px auto;padding:10px 14px;border-top:1px solid #333;
-        display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:4px 24px;font:12px ui-monospace,monospace}
-  #info div{display:flex;justify-content:space-between;gap:10px}
-  #info span:first-child{color:#999}
-  #info h2{grid-column:1/-1;font:600 12px system-ui,sans-serif;color:#bbb;margin:8px 0 2px;text-transform:uppercase;letter-spacing:.05em}
+  footer{text-align:center;color:#999;font:12px ui-monospace,monospace;margin:14px}
 </style></head>
 <body>
 <header><h1>esp32-tracker</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
@@ -337,12 +294,10 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
       <span>viewers</span><span id="clients">–</span>
     </div>
   </section>
-  <div id="view"><img id="s" alt="stream"></div>
+  <div id="view"><canvas id="c"></canvas></div>
   <section class="panel">
     <div id="found">ball: –</div>
-    <div class="big">
-      <span>distance</span><b id="dist">–</b>
-    </div>
+    <div class="big"><span>distance</span><b id="dist">–</b></div>
     <div class="small">
       <span>bbox</span><span id="bbox">–</span>
       <span>diameter</span><span id="diam">–</span>
@@ -355,32 +310,121 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
       <button id="calbtn">set</button><div id="calmsg"></div></div>
   </section>
 </main>
-<section id="info"></section>
+<footer id="res">–</footer>
 <script>
+// Everything visual happens here in the browser. The ESP32 only sends JPEG frames (each with an X-Ball header)
+// and a small /status JSON.
 const $ = id => document.getElementById(id);
-const img = $('s'), view = $('view');
-img.src = location.protocol + '//' + location.hostname + ':81/stream';
-// Debug rotation: browser-only, not saved.
-let rot = 0;
+const canvas = $('c'), ctx = canvas.getContext('2d'), view = $('view');
+const host = location.protocol + '//' + location.hostname;
+const BOX = 0.10;  // guide box inset: 10% of width / height
+
+let rot = 0;  // debug rotation, not saved
 $('rot').onclick = () => {
   rot = (rot + 90) % 360;
   $('rot').textContent = `rotate ${rot}°`;
   const side = rot % 180 !== 0;
   view.style.width = side ? 'calc(var(--w)*0.75)' : '';
   view.style.height = side ? 'var(--w)' : '';
-  img.style.transform = `translate(-50%,-50%) rotate(${rot}deg)`;
+  canvas.style.transform = `translate(-50%,-50%) rotate(${rot}deg)`;
 };
 $('calbtn').onclick = async () => {
   const r = await (await fetch('/calibrate?mm=' + $('calmm').value)).json();
   $('calmsg').textContent = r.ok ? `focal = ${r.focal_px.toFixed(1)} px (saved)` : 'no ball in view';
 };
+
+const gcd = (a, b) => b ? gcd(b, a % b) : a;
+function zoneOf(b, W, H) {
+  const col = b.x < W*BOX ? 0 : b.x > W*(1-BOX) ? 2 : 1, row = b.y < H*BOX ? 0 : b.y > H*(1-BOX) ? 2 : 1;
+  return [['top-left','top','top-right'],['left','inside','right'],['bottom-left','bottom','bottom-right']][row][col];
+}
+
+let drawn = 0;
+function draw(bmp, ball) {
+  const W = bmp.width, H = bmp.height;
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W; canvas.height = H;
+    $('res').textContent = `${W}×${H} · ${W/gcd(W,H)}:${H/gcd(W,H)}`;
+  }
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  ctx.lineWidth = 1; ctx.strokeStyle = '#f00';
+  ctx.strokeRect(Math.round(W*BOX) + .5, Math.round(H*BOX) + .5, Math.round(W*(1-2*BOX)), Math.round(H*(1-2*BOX)));
+  if (ball.found) {
+    ctx.lineWidth = 2; ctx.strokeStyle = '#0f0';
+    ctx.strokeRect(ball.x - ball.w/2, ball.y - ball.h/2, ball.w, ball.h);
+    ctx.beginPath(); ctx.moveTo(ball.x-5, ball.y); ctx.lineTo(ball.x+5, ball.y); ctx.moveTo(ball.x, ball.y-5); ctx.lineTo(ball.x, ball.y+5); ctx.stroke();
+  }
+  $('found').textContent = ball.found ? 'ball: tracking' : 'ball: not found';
+  $('dist').textContent = ball.found ? `${(ball.dist/10).toFixed(1)} cm` : '–';
+  $('bbox').textContent = ball.found ? `${ball.w}×${ball.h} px` : '–';
+  $('diam').textContent = ball.found ? `${ball.diam.toFixed(1)} px` : '–';
+  $('center').textContent = ball.found ? `${ball.x}, ${ball.y}` : '–';
+  $('zone').textContent = ball.found ? zoneOf(ball, W, H) : '–';
+  $('cells').textContent = ball.found ? ball.cells : '–';
+  drawn++;
+}
+
+// MJPEG over fetch: parse multipart parts ourselves so each frame's X-Ball data stays in sync with it.
+const CRLF2 = [13, 10, 13, 10];
+function findHeaderEnd(buf) {
+  for (let i = 0; i + 3 < buf.length; i++)
+    if (buf[i] === 13 && buf[i+1] === 10 && buf[i+2] === 13 && buf[i+3] === 10) return i;
+  return -1;
+}
+let pending = null, decoding = false;
+async function decodeLoop() {
+  if (decoding) return;
+  decoding = true;
+  while (pending) {
+    const { jpg, ball } = pending; pending = null;  // newest frame wins; older ones are skipped
+    try { draw(await createImageBitmap(new Blob([jpg], { type: 'image/jpeg' })), ball); } catch (e) {}
+  }
+  decoding = false;
+}
+async function stream() {
+  const dec = new TextDecoder();
+  for (;;) {
+    try {
+      const reader = (await fetch(host + ':81/stream', { cache: 'no-store' })).body.getReader();
+      let buf = new Uint8Array(0);
+      for (;;) {
+        for (;;) {
+          const he = findHeaderEnd(buf);
+          if (he < 0) break;
+          const head = dec.decode(buf.subarray(0, he));
+          const m = /Content-Length:\s*(\d+)/i.exec(head);
+          const start = he + 4;
+          if (!m) { buf = buf.subarray(start); continue; }
+          const len = +m[1];
+          if (buf.length < start + len) break;
+          const v = (/X-Ball:\s*([^\r\n]*)/i.exec(head) || [, '0'])[1].trim().split(/\s+/).map(Number);
+          const ball = { found: v[0] === 1, x: v[1], y: v[2], w: v[3], h: v[4], diam: v[5], dist: v[6], cells: v[7] };
+          pending = { jpg: buf.slice(start, start + len), ball };
+          buf = buf.subarray(start + len);
+          decodeLoop();
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
+      }
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+stream();
+
+// Live telemetry (small JSON) + fps actually drawn by this browser.
 const f1 = v => v.toFixed(1);
-async function poll(){
-  try{
+let lastDrawn = 0, lastT = performance.now();
+async function poll() {
+  try {
     const s = await (await fetch('/status')).json();
+    const now = performance.now();
+    const fps = (drawn - lastDrawn) * 1000 / (now - lastT); lastDrawn = drawn; lastT = now;
     const streaming = s.clients > 0;
     $('delay').textContent = streaming ? `${s.delay_ms.toFixed(0)} ms` : '–';
-    $('sfps').textContent = streaming ? `${f1(s.stream_fps)} fps` : '–';
+    $('sfps').textContent = `${f1(fps)} fps`;
     $('cfps').textContent = `${f1(s.cam_fps)} fps`;
     $('wait').textContent = `${f1(s.capture_ms)} ms`;
     $('track').textContent = `${f1(s.track_ms)} ms`;
@@ -390,60 +434,17 @@ async function poll(){
     $('kbps').textContent = streaming ? `${s.stream_kbps.toFixed(0)} KB/s` : '–';
     $('rssi').textContent = `${s.rssi} dBm`;
     $('clients').textContent = s.clients;
-    const b = s.ball;
-    $('found').textContent = b.found ? 'ball: tracking' : 'ball: not found';
-    $('dist').textContent = b.found ? `${(b.dist_mm/10).toFixed(1)} cm` : '–';
-    $('bbox').textContent = b.found ? `${b.w}×${b.h} px` : '–';
-    $('diam').textContent = b.found ? `${f1(b.diam_px)} px` : '–';
-    $('center').textContent = b.found ? `${b.x}, ${b.y}` : '–';
-    $('zone').textContent = b.found ? b.zone : '–';
-    $('cells').textContent = b.found ? b.pixels : '–';
     $('focal').textContent = `${f1(s.focal_px)} px${s.focal_calibrated ? '' : ' (default)'}`;
-  }catch(e){ $('found').textContent = 'status error'; }
-  setTimeout(poll, 250);
+  } catch (e) {}
+  setTimeout(poll, 500);
 }
 poll();
-// Bottom bar: image format and sensor state (slow poll).
-const INFO = [
-  ['Frame', [['resolution', i => `${i.width}×${i.height}`], ['aspect', i => i.aspect],
-             ['sensor window', i => `${i.sensor_window} → subsampled`], ['pixel format', i => i.pixformat],
-             ['frame buffers', i => `${i.fb_count} (grab ${i.grab})`]]],
-  ['Compression', [['encoder', i => i.encoder], ['jpeg quality', i => i.quality], ['chroma subsampling', i => i.subsampling],
-             ['frame size', i => `${(i.jpg_len/1024).toFixed(1)} KB`], ['bits per pixel', i => i.bpp.toFixed(2)],
-             ['vs raw YUV422', i => `${i.ratio.toFixed(1)}× smaller`]]],
-  ['Sensor', [['sensor', i => `${i.sensor} (0x${i.sensor_pid.toString(16)})`], ['xclk', i => `${i.xclk_mhz} MHz`],
-             ['h / v blanking', i => `${i.hb} / ${i.vb}`], ['row time', i => `${i.row_us.toFixed(1)} µs`],
-             ['frame period', i => `≈${i.frame_ms.toFixed(1)} ms (${(1000/i.frame_ms).toFixed(1)} fps max)`],
-             ['rolling-shutter skew', i => `≈${(i.row_us*i.height*2/1000).toFixed(0)} ms top→bottom`]]],
-  ['Exposure & color', [['AE target / avg luma', i => `${i.ae_target} / ${i.y_avg}`],
-             ['exposure', i => `${i.exp_rows} rows ≈ ${i.exp_ms.toFixed(1)} ms`], ['global gain', i => `${i.gain.toFixed(2)}×`],
-             ['saturation Cb / Cr', i => `${i.sat_cb.toFixed(2)}× / ${i.sat_cr.toFixed(2)}×`], ['contrast', i => `${i.contrast.toFixed(2)}×`]]],
-];
-async function info(){
-  try{
-    const i = await (await fetch('/info')).json();
-    $('info').innerHTML = INFO.map(([title, rows]) =>
-      `<h2>${title}</h2>` + rows.map(([k, f]) => `<div><span>${k}</span><span>${f(i)}</span></div>`).join('')).join('');
-  }catch(e){}
-  setTimeout(info, 2000);
-}
-info();
 </script>
 </body></html>)HTML";
 
 static esp_err_t index_handler(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/html");
   return httpd_resp_send(req, INDEX_HTML, sizeof(INDEX_HTML) - 1);
-}
-
-// "inside" the guide box, else which edge(s) the ball center is past, e.g. "left", "top-right".
-static const char *zone_of(const Ball &b) {
-  static const char *names[3][3] = {{"top-left", "top", "top-right"},
-                                    {"left", "inside", "right"},
-                                    {"bottom-left", "bottom", "bottom-right"}};
-  int col = b.x < BOX_L ? 0 : b.x > BOX_R ? 2 : 1;
-  int row = b.y < BOX_T ? 0 : b.y > BOX_B ? 2 : 1;
-  return names[row][col];
 }
 
 static esp_err_t status_handler(httpd_req_t *req) {
@@ -456,15 +457,15 @@ static esp_err_t status_handler(httpd_req_t *req) {
            "\"send_ms\":%.2f,\"delay_ms\":%.1f,\"stream_kbps\":%.1f,\"clients\":%d,\"rssi\":%d,\"sndbuf\":%d,"
            "\"jpg_len\":%d,\"frame\":%u,\"enc_errors\":%u,\"width\":%d,\"height\":%d,\"sensor_pid\":%u,"
            "\"focal_px\":%.2f,\"focal_calibrated\":%s,"
-           "\"ball\":{\"found\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"pixels\":%d,\"diam_px\":%.1f,\"dist_mm\":%.0f,\"zone\":\"%s\"},"
-           "\"cfg\":{\"amin\":%d,\"amax\":%d,\"cmin\":%d,\"ymin\":%d,\"minpix\":%d,\"quality\":%d,\"mask\":%d}}",
+           "\"ball\":{\"found\":%s,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"pixels\":%d,\"diam_px\":%.1f,\"dist_mm\":%.0f},"
+           "\"cfg\":{\"amin\":%d,\"amax\":%d,\"cmin\":%d,\"ymin\":%d,\"minpix\":%d,\"quality\":%d}}",
            s.cam_fps, s.stream_fps, s.capture_ms, s.track_ms, s.encode_ms,
            s.send_ms, s.delay_ms, s.stream_kbps, stream_clients, (int)WiFi.RSSI(), sndbuf_result,
            s.jpg_len, (unsigned)frame_id, (unsigned)s.enc_errors, W, H, sensor_pid,
            focal_px, focal_calibrated ? "true" : "false",
            s.ball.found ? "true" : "false", s.ball.x, s.ball.y, s.ball.w, s.ball.h, s.ball.pixels,
-           s.ball.diam_px, s.ball.dist_mm, zone_of(s.ball),
-           cfg.amin, cfg.amax, cfg.cmin, cfg.ymin, cfg.minpix, cfg.quality, cfg.mask ? 1 : 0);
+           s.ball.diam_px, s.ball.dist_mm,
+           cfg.amin, cfg.amax, cfg.cmin, cfg.ymin, cfg.minpix, cfg.quality);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -494,39 +495,6 @@ static esp_err_t bench_handler(httpd_req_t *req) {
   httpd_resp_send_chunk(req, NULL, 0);
   Serial.printf("bench: %d KB in %.0f ms\n", kb, (esp_timer_get_time() - t) / 1000.0);
   return ESP_OK;
-}
-
-// /info : image format + live sensor state, for the viewer's bottom bar (polled slowly; reads registers over SCCB).
-static esp_err_t info_handler(httpd_req_t *req) {
-  sensor_t *sn = esp_camera_sensor_get();
-  auto rd = [&](int a) { return sn->get_reg(sn, a, 0xff); };
-  int hb = ((rd(0x0f) & 0x0f) << 8) | rd(0x01);
-  int vb = ((rd(0x0f) >> 4) << 8) | rd(0x02);
-  int win_h = ((rd(0x09) & 0x01) << 8) | rd(0x0a);
-  int win_w = ((rd(0x0b) & 0x03) << 8) | rd(0x0c);
-  int exp_rows = ((rd(0x03) & 0x0f) << 8) | rd(0x04);
-  // Row time in pixel clocks = window width + HB + fixed overhead (46, measured); pixel clock = XCLK/2 for YUV.
-  float row_us = (win_w + hb + 46) / (XCLK_HZ / 2e6f);
-  float frame_ms = (win_h + 8 + vb) * row_us / 1000;
-  xSemaphoreTake(frame_lock, portMAX_DELAY);
-  int jpg_len = stats.jpg_len;
-  xSemaphoreGive(frame_lock);
-  char buf[900];
-  snprintf(buf, sizeof(buf),
-           "{\"sensor\":\"%s\",\"sensor_pid\":%u,\"width\":%d,\"height\":%d,\"aspect\":\"4:3\","
-           "\"sensor_window\":\"%dx%d\",\"pixformat\":\"YUV422 (YUYV)\",\"encoder\":\"esp_new_jpeg\","
-           "\"quality\":%d,\"subsampling\":\"4:2:0\",\"jpg_len\":%d,\"bpp\":%.2f,\"ratio\":%.1f,"
-           "\"xclk_mhz\":%.0f,\"hb\":%d,\"vb\":%d,\"row_us\":%.1f,\"frame_ms\":%.1f,"
-           "\"ae_target\":%d,\"y_avg\":%d,\"exp_rows\":%d,\"exp_ms\":%.1f,\"gain\":%.2f,"
-           "\"sat_cb\":%.2f,\"sat_cr\":%.2f,\"contrast\":%.2f,\"fb_count\":%d,\"grab\":\"latest\"}",
-           sensor_pid == 0x9b ? "GC0308" : "unknown", sensor_pid, W, H, win_w, win_h, cfg.quality, jpg_len,
-           jpg_len * 8.0f / (W * H), jpg_len ? (W * H * 2.0f) / jpg_len : 0.0f,
-           XCLK_HZ / 1e6f, hb, vb, row_us, frame_ms,
-           rd(0xd3), rd(0xd4), exp_rows, exp_rows * row_us / 1000, (rd(0x50) & 0x3f) / 16.0f,
-           rd(0xb1) / 32.0f, rd(0xb2) / 32.0f, rd(0xb3) / 64.0f, FB_COUNT);
-  httpd_resp_set_type(req, "application/json");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  return httpd_resp_sendstr(req, buf);
 }
 
 // /calibrate?mm=500 : with the ball held at a known distance, focal = diameter_px * distance / ball_size.
@@ -563,8 +531,6 @@ static esp_err_t config_handler(httpd_req_t *req) {
     cfg_int(q, "ymin", cfg.ymin, 0, 255);
     cfg_int(q, "minpix", cfg.minpix, 1, GW * GH);
     cfg_int(q, "quality", cfg.quality, 10, 95);
-    char v[4];
-    if (httpd_query_key_value(q, "mask", v, sizeof(v)) == ESP_OK) cfg.mask = atoi(v) != 0;
   }
   return status_handler(req);
 }
@@ -587,12 +553,13 @@ static esp_err_t reg_handler(httpd_req_t *req) {
 }
 
 // Copies the newest JPEG (waiting for one newer than `seen`) into buf.
-static size_t copy_latest(uint8_t *buf, uint32_t &seen, int64_t *t0 = NULL) {
+static size_t copy_latest(uint8_t *buf, uint32_t &seen, int64_t *t0 = NULL, Ball *ball = NULL) {
   while (frame_id == seen) vTaskDelay(pdMS_TO_TICKS(1));
   xSemaphoreTake(frame_lock, portMAX_DELAY);
   size_t len = latest_len;
   memcpy(buf, latest_jpg, len);
   if (t0) *t0 = latest_t0;
+  if (ball) *ball = latest_ball;
   seen = frame_id;
   xSemaphoreGive(frame_lock);
   return len;
@@ -622,7 +589,7 @@ static const char *STREAM_HDR =
   "Access-Control-Allow-Origin: *\r\n"
   "Cache-Control: no-cache\r\n"
   "Connection: close\r\n\r\n";
-static const int PART_RESERVE = 96;
+static const int PART_RESERVE = 192;
 
 static bool send_all(httpd_req_t *req, const uint8_t *p, size_t len) {
   while (len) {
@@ -647,10 +614,15 @@ static void stream_task(void *arg) {
   float send_acc = 0, delay_acc = 0;
   while (ok) {
     int64_t t0;
+    Ball b;
     uint8_t *jpg = buf + PART_RESERVE;
-    size_t len = copy_latest(jpg, seen, &t0);
+    size_t len = copy_latest(jpg, seen, &t0, &b);
     char part[PART_RESERVE];
-    int hlen = snprintf(part, sizeof(part), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)len);
+    // X-Ball: found x y w h diam_px dist_mm cells  (overlays are drawn by the browser)
+    int hlen = snprintf(part, sizeof(part),
+                        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\nX-Frame: %u\r\n"
+                        "X-Ball: %d %d %d %d %d %.1f %.0f %d\r\n\r\n",
+                        (unsigned)len, (unsigned)seen, b.found, b.x, b.y, b.w, b.h, b.diam_px, b.dist_mm, b.pixels);
     memcpy(jpg - hlen, part, hlen);
     jpg[len] = '\r'; jpg[len + 1] = '\n';
     int64_t ts = esp_timer_get_time();
@@ -704,7 +676,6 @@ static void start_servers() {
     {.uri = "/capture", .method = HTTP_GET, .handler = capture_handler, .user_ctx = NULL},
     {.uri = "/reg", .method = HTTP_GET, .handler = reg_handler, .user_ctx = NULL},
     {.uri = "/calibrate", .method = HTTP_GET, .handler = calibrate_handler, .user_ctx = NULL},
-    {.uri = "/info", .method = HTTP_GET, .handler = info_handler, .user_ctx = NULL},
     {.uri = "/bench", .method = HTTP_GET, .handler = bench_handler, .user_ctx = NULL},
   };
   if (httpd_start(&web_httpd, &config) == ESP_OK)
