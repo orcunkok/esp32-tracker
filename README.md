@@ -4,7 +4,10 @@ ESP32-S3 camera web server with a simple tennis-ball color tracker.
 
 - `http://<ip>/` – viewer: left = delay, stream/camera fps, stage timings, Wi-Fi; middle = stream (+ debug rotate button, not saved); right = ball box, diameter, distance, zone, calibration; bottom = resolution and aspect ratio. **All drawing happens in the browser** (canvas): the ESP32 sends only clean JPEG frames plus telemetry
 - `http://<ip>:81/stream` – MJPEG stream of clean frames; every part carries that frame's detection:
-  `X-Ball: found x y w h diam_px dist_mm cells` (the viewer parses the multipart stream with `fetch` so overlays stay in sync)
+  `X-Ball: found x y w h diam_px dist_mm cells`
+- `http://<ip>:81/feed` – same bytes as `application/octet-stream`; the viewer reads this with `fetch` and parses the parts itself
+  so overlays stay in sync. (Safari buffers `multipart/x-mixed-replace` responses in `fetch` and never delivers frames,
+  so the viewer must not use `/stream`.)
 - `http://<ip>/status` – JSON: fps, timings, delay, throughput, RSSI, ball `{found,x,y,w,h,pixels,diam_px,dist_mm,zone}`, focal length
 - `http://<ip>/calibrate?mm=500` – hold the ball at a known distance; sets the focal length (saved in NVS)
 - `http://<ip>/bench?kb=1024` – debug: raw TCP throughput test (`?pause=1/0` pauses camera, `?ps=0` sets Wi-Fi power save)

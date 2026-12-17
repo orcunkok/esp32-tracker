@@ -4,7 +4,9 @@
 //   http://<ip>/config    debug: set tracker/encoder params via query string
 //   http://<ip>/calibrate?mm=500  hold the ball at 500 mm, sets focal length for distance
 //   http://<ip>/capture   latest JPEG
-//   http://<ip>:81/stream MJPEG stream; each part carries an "X-Ball:" header with that frame's detection
+//   http://<ip>:81/stream MJPEG stream (multipart, for <img>/VLC); each part has an "X-Ball:" detection header
+//   http://<ip>:81/feed   same bytes as application/octet-stream, for the viewer's fetch() parser (Safari buffers
+//                         multipart/x-mixed-replace responses in fetch, so the viewer must not use /stream)
 //
 // Pipeline (camera task, core 1): capture YUV422 -> track ball -> draw overlay -> JPEG (esp_new_jpeg)
 // -> publish. HTTP handlers only copy out the latest JPEG, so streaming never stalls capture.
@@ -386,7 +388,9 @@ async function stream() {
   const dec = new TextDecoder();
   for (;;) {
     try {
-      const reader = (await fetch(host + ':81/stream', { cache: 'no-store' })).body.getReader();
+      const resp = await fetch(host + ':81/feed', { cache: 'no-store' });
+      if (!resp.ok) throw new Error('feed HTTP ' + resp.status);
+      const reader = resp.body.getReader();
       let buf = new Uint8Array(0);
       for (;;) {
         for (;;) {
@@ -408,10 +412,17 @@ async function stream() {
         if (done) break;
         const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
       }
-    } catch (e) {}
+    } catch (e) { showMsg('stream error: ' + e.message + ' (retrying)'); }
     await new Promise(r => setTimeout(r, 1000));
   }
 }
+function showMsg(t) {
+  if (drawn) return;  // only before the first frame
+  canvas.width = 320; canvas.height = 240;
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 320, 240);
+  ctx.fillStyle = '#aaa'; ctx.font = '12px system-ui'; ctx.fillText(t, 10, 120);
+}
+showMsg('connecting to stream…');
 stream();
 
 // Live telemetry (small JSON) + fps actually drawn by this browser.
@@ -583,11 +594,12 @@ static esp_err_t capture_handler(httpd_req_t *req) {
 // 5.7 KB / round-trip time. To keep RTT low each frame goes out in ONE write (part header + JPEG + CRLF)
 // with TCP_NODELAY, instead of three small chunked writes that can stall on Nagle / delayed ACK.
 // Each viewer gets its own task (async request), so one open stream no longer blocks other clients.
-static const char *STREAM_HDR =
+static const char *STREAM_HDR_FMT =
   "HTTP/1.1 200 OK\r\n"
-  "Content-Type: multipart/x-mixed-replace;boundary=frame\r\n"
+  "Content-Type: %s\r\n"
   "Access-Control-Allow-Origin: *\r\n"
-  "Cache-Control: no-cache\r\n"
+  "Cache-Control: no-cache, no-store\r\n"
+  "X-Content-Type-Options: nosniff\r\n"
   "Connection: close\r\n\r\n";
 static const int PART_RESERVE = 192;
 
@@ -609,7 +621,11 @@ static void stream_task(void *arg) {
   sndbuf_result = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
 
   uint8_t *buf = (uint8_t *)heap_caps_malloc(PART_RESERVE + JPG_MAX + 2, MALLOC_CAP_SPIRAM);
-  bool ok = buf && send_all(req, (const uint8_t *)STREAM_HDR, strlen(STREAM_HDR));
+  char hdr[256];
+  bool feed = strncmp(req->uri, "/feed", 5) == 0;
+  int hl = snprintf(hdr, sizeof(hdr), STREAM_HDR_FMT,
+                    feed ? "application/octet-stream" : "multipart/x-mixed-replace;boundary=frame");
+  bool ok = buf && send_all(req, (const uint8_t *)hdr, hl);
   uint32_t seen = 0, win_frames = 0, win_bytes = 0, win_start = millis();
   float send_acc = 0, delay_acc = 0;
   while (ok) {
@@ -686,7 +702,11 @@ static void start_servers() {
   config.ctrl_port = 32769;
   config.lru_purge_enable = true;
   httpd_uri_t stream_uri = {.uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL};
-  if (httpd_start(&stream_httpd, &config) == ESP_OK) httpd_register_uri_handler(stream_httpd, &stream_uri);
+  httpd_uri_t feed_uri = {.uri = "/feed", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL};
+  if (httpd_start(&stream_httpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(stream_httpd, &stream_uri);
+    httpd_register_uri_handler(stream_httpd, &feed_uri);
+  }
 }
 
 // ======================= setup =======================
