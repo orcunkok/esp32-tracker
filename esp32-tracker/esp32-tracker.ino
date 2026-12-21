@@ -311,7 +311,7 @@ static void encoder_task(void *) {
 // ======================= HTTP =======================
 static const char INDEX_HTML[] = R"HTML(<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>esp32-tracker</title>
+<title>tracker/object distance estimator</title>
 <style>
   :root{--w:min(560px,92vw)}
   body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif}
@@ -324,6 +324,7 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   .big{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin-bottom:12px}
   .big span:nth-child(odd){color:#999;align-self:end}
   .big b{font-size:22px;font-weight:600;color:#fff}
+  #dist{color:#f33}
   .small{display:grid;grid-template-columns:auto 1fr;gap:3px 10px}
   .small span:nth-child(odd){color:#999}
   .small span:nth-child(even){text-align:right}
@@ -335,7 +336,7 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   footer{text-align:center;color:#ccc;font:13px ui-monospace,monospace;margin:14px}
 </style></head>
 <body>
-<header><h1>esp32-tracker</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
+<header><h1>tracker/object distance estimator</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
 <main>
   <section class="panel">
     <div class="big">
