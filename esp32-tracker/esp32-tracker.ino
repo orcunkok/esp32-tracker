@@ -15,6 +15,7 @@
 //     It is best effort: if it's busy, the tracker returns the frame and moves on.
 
 #include <WiFi.h>
+#include <WiFiMulti.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include "lwip/sockets.h"
@@ -26,6 +27,8 @@
 #include "camera_pins.h"
 #include "tracker_types.h"
 #include "secrets.h"
+
+static WiFiMulti wifi_multi;  // joins whichever known network (secrets.h) it finds
 
 static const char *HOSTNAME = "esp32-tracker";
 static const int W = 320, H = 240;   // QVGA
@@ -862,10 +865,13 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setSleep(false);  // modem sleep adds large latency/jitter to streaming
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("Connecting to Wi-Fi \"%s\"", WIFI_SSID);
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
-  Serial.println();
+  wifi_multi.addAP(WIFI_SSID, WIFI_PASS);
+#ifdef WIFI_SSID2
+  wifi_multi.addAP(WIFI_SSID2, WIFI_PASS2);
+#endif
+  Serial.print("Connecting to Wi-Fi");
+  while (wifi_multi.run() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.printf("\nConnected to \"%s\"\n", WiFi.SSID().c_str());
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
   Serial.printf("Wi-Fi RSSI %d dBm, channel %d\n", WiFi.RSSI(), WiFi.channel());
 
@@ -879,6 +885,8 @@ void setup() {
 
 void loop() {
   delay(5000);
+  if (WiFi.status() != WL_CONNECTED && wifi_multi.run() == WL_CONNECTED)  // lost Wi-Fi: rejoin any known network
+    Serial.printf("Reconnected to \"%s\": http://%s/\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
   Serial.printf("track %.1f fps (max iv %.0f ms, drops %u) | enc %.1f fps %.1f ms | stream %.1f fps (%d) | ball %s %.0f mm\n",
                 stats.cam_fps, stats.iv_max_ms, (unsigned)stats.drops_total, stats.enc_fps, stats.encode_ms,
                 stats.stream_fps, stream_clients, stats.ball.found ? "yes" : "no", stats.ball.dist_mm);
