@@ -48,15 +48,30 @@ static float focal_px = 307.0f;
 static bool focal_calibrated = false;
 
 // ---- tunables (changed live via /config) ----
-// Ball color is tested in the sensor's own YUV chroma plane: yel = 128-U (yellowness), red = V-128.
+// Ball color is tested in the sensor's own YUV chroma plane, relative to the scene's average color
+// (last frame): yel = avgU-U (yellowness), red = V-avgV. A warm or cool light shifts the whole scene,
+// so it cancels out and the ball stays the "more yellow than the room" patch.
+// Warm indoor frame (2026-12): ball 9 deg / chroma 30, floor <= 16 chroma or pointing away (-140 deg).
+// Older absolute numbers, for reference:
 // Measured on real frames: tennis ball sits at angle atan2(red, yel) ~ -4..28 deg (median 7) with
 // chroma 27..54+; skin sits at 28..63 deg (median 56). Background is near gray (chroma < 15).
 struct Config {
-  volatile int amin = -40, amax = 20;  // allowed chroma angle, degrees
+  volatile int amin = -25, amax = 25;  // allowed chroma angle, degrees
   volatile int cmin = 20;              // min chroma magnitude
   volatile int ymin = 60;              // min luma
   volatile int minpix = 12;            // min blob size in grid cells (after erosion)
   volatile int quality = 80;           // JPEG quality
+  // STAB (see control_update). Image direction in degrees (0 = right, 90 = down, 180 = left, -90 = up)
+  // the ball moves when the +X / +Y motor pushes. MUST match the real droid, or STAB adds swing.
+  volatile int dxa = -90, dya = 180;  // measured: +X moves the ball up, +Y moves it left
+  // Gains are loop strength (x0.01) divided by each motor's calibrated push strength G (CAL).
+  volatile int pd = 14;                // damping strength  (1st goal: ball stops moving)
+  volatile int per = 1820;             // swing period, ms (measured: 10 swings = 18.2 s). STAB stays stable for
+                                       // real periods 1.3-2.6 s (~0.4-1.7 m of line); outside that, set it here
+  volatile int hg = 50;                // hold: share of the swing-centre error corrected each swing (x0.01)
+  volatile int lead = 470;             // ms from command to push actually acting (fitted from the log)
+  volatile int tmax = 40;              // STAB thrust limit, % of full thrust (40 % thrust ~ 65 % duty)
+  volatile int idle = 10;              // STAB keeps +X/+Y spinning at this duty: no stalls, faster response
 } cfg;
 
 // ---- shared state ----
@@ -120,8 +135,10 @@ static void update_angle_cache() {
 
 static inline YuvLayout layout() { return YuvLayout{0, 1, 2, 3}; }  // GC0308 here delivers YUYV (verified)
 
+static int scene_u = 128, scene_v = 128;  // average chroma of the last frame
+
 static inline bool is_ball_color(int y, int u, int v) {
-  int yel = 128 - u, red = v - 128;
+  int yel = scene_u - u, red = v - scene_v;
   if (y < cfg.ymin || yel <= 0) return false;
   if (yel * yel + red * red < cfg.cmin * cfg.cmin) return false;
   return red * 1000 >= yel * tan_amin && red * 1000 <= yel * tan_amax;
@@ -131,13 +148,17 @@ static Ball track(const uint8_t *img) {
   YuvLayout L = layout();
   update_angle_cache();
   // 1. color mask on a 160x120 grid (one macropixel per cell, every 2nd row)
+  uint32_t sum_u = 0, sum_v = 0;
   for (int gy = 0; gy < GH; gy++) {
     const uint8_t *row = img + (gy * STEP * W) * 2;
     for (int gx = 0; gx < GW; gx++) {
       const uint8_t *m = row + gx * 4;
+      sum_u += m[L.u]; sum_v += m[L.v];
       mask_buf[gy * GW + gx] = is_ball_color((m[L.y0] + m[L.y1]) >> 1, m[L.u], m[L.v]);
     }
   }
+  scene_u = sum_u / (GW * GH);  // used from the next frame on
+  scene_v = sum_v / (GW * GH);
   // 2. erosion: keep a cell only if >= 3 of its 4 neighbours also match.
   //    Removes speckle (stray skin/foliage pixels) and cuts thin bridges between the ball and a hand.
   memset(ero_buf, 0, GW * GH);
@@ -148,15 +169,15 @@ static Ball track(const uint8_t *img) {
     }
 
   // 3. connected blobs; keep the most ball-like one
-  Ball best = {false, 0, 0, 0, 0, 0};
+  Ball best = {false, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   int best_score = 0;
   for (int start = 0; start < GW * GH; start++) {
     if (ero_buf[start] != 1) continue;
-    int sp = 0, n = 0, x0 = GW, x1 = 0, y0 = GH, y1 = 0;
+    int sp = 0, n = 0, x0 = GW, x1 = 0, y0 = GH, y1 = 0, sumx = 0, sumy = 0;
     bfs_stack[sp++] = start; ero_buf[start] = 2;
     while (sp) {
       int i = bfs_stack[--sp], x = i % GW, y = i / GW;
-      n++;
+      n++; sumx += x; sumy += y;
       if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
       if (x > 0      && ero_buf[i - 1] == 1)  { ero_buf[i - 1] = 2;  bfs_stack[sp++] = i - 1; }
       if (x < GW - 1 && ero_buf[i + 1] == 1)  { ero_buf[i + 1] = 2;  bfs_stack[sp++] = i + 1; }
@@ -172,7 +193,8 @@ static Ball track(const uint8_t *img) {
     if (score > best_score) {
       best_score = score;
       // +1 cell each side compensates for the erosion
-      best = {true, (x0 + x1 + 1) * STEP / 2, (y0 + y1 + 1) * STEP / 2, (bw + 2) * STEP, (bh + 2) * STEP, n};
+      best = {true, (x0 + x1 + 1) * STEP / 2, (y0 + y1 + 1) * STEP / 2, (bw + 2) * STEP, (bh + 2) * STEP, n, 0, 0,
+              (sumx / (float)n + 0.5f) * STEP, (sumy / (float)n + 0.5f) * STEP};
     }
   }
   return best;
@@ -208,6 +230,8 @@ struct EncJob { camera_fb_t *fb; Ball ball; int64_t t0; };
 static QueueHandle_t enc_q;          // length 1: tracker -> encoder
 static volatile bool enc_busy = false;
 
+static void control_update(const Ball &b);
+
 static void tracker_task(void *) {
   uint32_t win_start = millis(), win_frames = 0;
   float cap_acc = 0, trk_acc = 0;
@@ -240,6 +264,7 @@ static void tracker_task(void *) {
     xSemaphoreTake(frame_lock, portMAX_DELAY);
     stats.ball = b;                  // latest telemetry: this is what a motor controller would read
     xSemaphoreGive(frame_lock);
+    control_update(b);               // log + CAL + STAB: computes thrust only, motor_tick writes the pins
 
     // Hand the frame to the encoder only if it is idle; never wait for it.
     EncJob job = {fb, b, t0};
@@ -337,6 +362,26 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   .cal{margin-top:14px;color:#999}
   .cal input{width:4em;background:#222;color:#ddd;border:1px solid #444}
   footer{text-align:center;color:#ccc;font:13px ui-monospace,monospace;margin:14px}
+  #motors{width:min(760px,94vw);margin:0 auto 24px;font:13px ui-monospace,monospace;border-top:1px solid #333;padding-top:12px}
+  .mrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .mcross{display:grid;grid-template-columns:repeat(3,72px);grid-template-rows:repeat(3,58px);gap:6px;
+          grid-template-areas:". px ." "py . ny" ". nx ."}
+  .mbtn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;width:72px;height:58px;box-sizing:border-box;
+        border:1px solid #444;border-radius:8px;background:#1c1c1c;color:#ddd;cursor:pointer;user-select:none;position:relative;font:inherit}
+  .mbtn input{position:absolute;opacity:0;pointer-events:none}
+  .mbtn b{font-size:16px;color:#fff}
+  .mbtn small{color:#888}
+  .mbtn:has(input:checked){border-color:#8cf;background:#1b2a33}
+  .mbtn:has(input:focus-visible),.mbtn:focus-visible{outline:2px solid #8cf;outline-offset:2px}
+  .mbtn.run small{color:#f93;font-weight:600}
+  #mstop{background:#5a1010;border-color:#c33;color:#fff;font-weight:700;font-size:14px}
+  #mstop:active{background:#a01818}
+  #mstab{font-weight:700;font-size:14px;color:#fff}
+  #mstab.run,#mcal.run{border-color:#8cf;background:#1b2a33}
+  #mcal{font-weight:700;font-size:14px;color:#fff}
+  .mspeed{display:flex;align-items:center;gap:10px;flex:1;min-width:220px}
+  .mspeed input{flex:1;accent-color:#8cf}
+  .mspeed output{min-width:4.5em;text-align:right;color:#fff;font-size:15px}
 </style></head>
 <body>
 <header><h1>tracker/object distance estimator</h1><a href="/capture" target="_blank">snapshot</a><button id="rot">rotate 0°</button></header>
@@ -378,6 +423,20 @@ static const char INDEX_HTML[] = R"HTML(<!doctype html>
   </section>
 </main>
 <footer><span id="res">–</span> &nbsp; <button id="toggle">stop stream</button></footer>
+<section id="motors">
+  <div class="mrow">
+    <button id="mstop" class="mbtn" type="button">STOP</button>
+    <button id="mstab" class="mbtn" type="button">STAB<small id="mst">off</small></button>
+    <button id="mcal" class="mbtn" type="button">CAL<small id="mct">–</small></button>
+    <div class="mcross">
+      <label class="mbtn" style="grid-area:px"><input type="checkbox" value="0"><b>+X</b><small id="m0">off</small></label>
+      <label class="mbtn" style="grid-area:py"><input type="checkbox" value="2"><b>+Y</b><small id="m2">off</small></label>
+      <label class="mbtn" style="grid-area:ny"><input type="checkbox" value="3"><b>−Y</b><small id="m3">off</small></label>
+      <label class="mbtn" style="grid-area:nx"><input type="checkbox" value="1"><b>−X</b><small id="m1">off</small></label>
+    </div>
+    <div class="mspeed"><input id="mspd" type="range" min="0" max="80" step="1" value="0" aria-label="speed"><output id="mout">0 %</output></div>
+  </div>
+</section>
 <script>
 // Everything visual happens here in the browser. The ESP32 only sends JPEG frames (each with an X-Ball header)
 // and a small /status JSON.
@@ -526,6 +585,46 @@ async function poll() {
   setTimeout(poll, 500);
 }
 poll();
+
+// Motors: the ESP32 holds the state (which motors, what %). Clicking a motor or moving the slider sends
+// "motors N.. at %" to the ESP32; the page then simply shows whatever the ESP32 reports back.
+const mspd = $('mspd'), picks = [...document.querySelectorAll('.mbtn input')];
+let mesp = {m: 0, d: 0}, mtouch = 0, mtimer = null;
+function mshow(r) {
+  mesp = r;
+  picks.forEach(p => p.checked = !!(r.m >> +p.value & 1));
+  if (performance.now() - mtouch > 400) { mspd.value = r.d; $('mout').textContent = r.d + ' %'; }  // not while sliding
+  for (let i = 0; i < 4; i++) {
+    let pct = (r.m >> i & 1) ? r.d : 0;
+    if (r.s) pct = i == 0 ? r.tx : i == 2 ? r.ty : 0;   // STAB: what the controller is pushing
+    $('m' + i).textContent = pct > 0 ? pct + ' %' : 'off';
+    $('m' + i).parentElement.classList.toggle('run', pct > 0);
+  }
+  $('mstab').classList.toggle('run', !!r.s);
+  $('mst').textContent = r.s ? 'on' : 'off';
+  const cal = r.c >= 1 && r.c <= 3;
+  $('mcal').classList.toggle('run', cal);
+  $('mct').textContent = cal ? 'running' : r.c == 4 ? 'ok' : r.c == -1 ? 'failed' : '–';
+  $('mcal').title = `${r.cmsg} | push strength x ${r.gx} y ${r.gy} px`;
+  if (cal) { $('m0').textContent = $('m2').textContent = r.tx + ' %'; }
+}
+async function mcall(qs) {
+  try { mshow(await (await fetch('/motor' + qs, {cache: 'no-store'})).json()); } catch (e) {}
+}
+function msend(m, d) { mcall(`?m=${m}&d=${d}`); }
+picks.forEach(p => p.onchange = () => msend(mesp.m ^ (1 << +p.value), +mspd.value));
+mspd.oninput = () => {
+  mtouch = performance.now(); $('mout').textContent = mspd.value + ' %';
+  clearTimeout(mtimer); mtimer = setTimeout(() => msend(mesp.m, +mspd.value), 40);
+};
+$('mstop').onclick = () => mcall('?stop=1');
+$('mstab').onclick = () => mcall(mesp.s ? '?stab=0' : '?stab=1');
+$('mcal').onclick = () => mcall('?cal=1');
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); mcall('?stop=1'); } }, true);
+addEventListener('keyup', e => { if (e.code === 'Space') e.preventDefault(); }, true);
+addEventListener('pagehide', () => fetch('/motor?stop=1', {keepalive: true}));
+setInterval(() => mcall(''), 250);   // keep-alive + live state from the ESP32
+mcall('');
 </script>
 </body></html>)HTML";
 
@@ -611,6 +710,306 @@ static void cfg_int(const char *q, const char *key, volatile int &dst, int lo, i
   if (httpd_query_key_value(q, key, v, sizeof(v)) == ESP_OK) dst = constrain(atoi(v), lo, hi);
 }
 
+// ======================= motors =======================
+// Two DRV8833s, one motor per channel. AIN2/BIN2 are wired to GND, so each motor runs one direction only:
+// PWM on IN1 sets its speed, STBY (both drivers) enables the outputs. 1S 3.7 V pack, 3.7 V motors: 0-100 %.
+//
+// The web page only leaves a request here. A 20 ms timer, independent of loop() and the web server, is the only
+// code that touches the motor pins: it stops everything if the page is silent for 1 s or Wi-Fi is lost, then
+// applies the result. So a stuck loop(), web server or browser can't keep the motors running.
+// Motors are off at boot, and after any stop they stay off until the page sends a new request.
+static const int MOTOR_STBY = 40;
+static const int MOTOR_PIN[4] = {21, 47, 38, 14};  // +X (D1 AIN1), -X (D1 BIN1), +Y (D2 AIN1), -Y (D2 BIN1)
+static const uint32_t MOTOR_TIMEOUT_MS = 1000;
+static const int MOTOR_MAX_PCT = 80;               // hard cap: no motor ever gets more than 80 % duty
+static volatile uint32_t motor_req = 0;            // (mask << 8) | percent, one value so it's never half-updated
+static volatile uint32_t motor_last_ms = 0;        // last word from the page
+static volatile bool motor_kill = false;           // stop NOW, no shaping (STOP button, timeouts)
+static volatile const char *motor_stop_why = NULL; // set by the timer, printed by loop()
+
+// Manual commands go to the pins raw. STAB thrust (0..1 of full) is turned into duty with thrust ~ (duty - 5 %)^2.
+static const float DUTY_STOP = 5, DUTY_START = 8;  // measured: props stop below 5 %, start from rest at 8 %
+// STAB/CAL outputs may rise at most this much per 20 ms tick (falls are instant). A jump from standstill
+// to 40 % on both motors only buzzed (CAL log, 2026-12-24); your slider ramps up and spins fine.
+// Manual commands stay raw.
+static const float CTRL_RISE = 3;      // = 150 % per second
+
+static float thrust_to_duty(float t) { return t > 0 ? DUTY_STOP + (100 - DUTY_STOP) * sqrtf(t) : 0; }
+
+// ---- STAB: hold the droid steady over the ball ----
+// Only +X and +Y have props, so the droid can only be pushed those two ways.
+// 1st goal: the ball stops moving in the image (damp the swing). 2nd, weaker: bring the ball to the centre.
+// Every camera frame: e = ball - image centre (px), v = its speed (px/s). For each motor, D = the image
+// direction the ball moves when it pushes (cfg.dxa / dya), G = how far (px) full thrust moves the ball (CAL).
+// thrust = steady hold push + pd * -(speed `lead` ms ahead) / G, kept between 0 and tmax (a prop only
+// pushes). See the STAB part of control_update: the hold push is learned while running.
+// While STAB is on, +X and +Y idle at cfg.idle duty (equal, so their twists cancel): no stalls, faster push.
+// Camera and motors turn together, so yaw doesn't change any of this.
+static volatile bool stab_on = false;
+static volatile uint32_t stab_t = 0;   // (thrust_y * 10000) << 16 | thrust_x * 10000
+static volatile uint32_t stab_ms = 0;  // last update from a frame with the ball
+static volatile uint8_t out_duty[4];   // what motor_tick last wrote (for the log)
+
+// CAL: measure G. Average the ball position over one swing period with the motors off, then over one
+// swing period with +X and +Y both at CAL_DUTY (equal: no twist). Averaging over a full period cancels the
+// swing. The shift along each motor's direction / its thrust = G. Saved to flash.
+static const int CAL_DUTY = 40;
+static volatile int cal_state = 0;     // 0 idle, 1 baseline, 2 spin-up, 3 pushing, 4 done, -1 failed
+static volatile int cal_duty = 0;      // duty on +X and +Y while calibrating (motor_tick)
+static volatile const char *cal_msg = "not run";
+static volatile bool cal_begin = false;   // set by /motor?cal=1: start from the beginning
+static float gain_x = 185, gain_y = 185;  // px per full thrust; estimate until CAL runs
+
+// Log: one row per camera frame, last 30 s. GET /log returns it as CSV.
+struct LogRow { uint32_t ms; int16_t x, y, vx, vy; uint8_t found, mode, dx, dy, hx, hy; uint16_t per; };
+static const int LOG_N = 3000;         // 2 min at 25 fps, in PSRAM
+static LogRow *logbuf;
+static float hold_t[2];                // STAB steady push (thrust) for +X, +Y
+static volatile uint32_t log_count = 0;
+
+static float thrust_of(float d) { return d > DUTY_STOP ? sq((d - DUTY_STOP) / (100 - DUTY_STOP)) : 0; }
+
+static void control_update(const Ball &b) {
+  static float ex, ey, vx, vy;
+  static int64_t last_us = 0;
+  static bool have = false;
+  static uint32_t cal_t0, last_seen;
+  static float sx, sy, bx0, by0;
+  static int sn;
+  uint32_t now = millis();
+
+  // ball position + speed (always, so manual tests are logged too)
+  if (b.found) {
+    int64_t us = esp_timer_get_time();
+    float dt = (us - last_us) / 1e6f;
+    last_us = us;
+    float x = b.cx - W / 2, y = b.cy - H / 2;
+    if (!have || dt > 0.3f) { vx = vy = 0; have = true; }
+    else { vx += 0.7f * ((x - ex) / dt - vx); vy += 0.7f * ((y - ey) / dt - vy); }  // light smoothing only
+    ex = x; ey = y;
+    last_seen = now;
+  } else if (now - last_seen > 300) {
+    have = false;
+  }
+
+  // log
+  if (logbuf) {
+    LogRow &r = logbuf[log_count % LOG_N];
+    r = {now, (int16_t)(ex * 10), (int16_t)(ey * 10), (int16_t)vx, (int16_t)vy, (uint8_t)b.found,
+         (uint8_t)(stab_on ? 1 : (cal_state >= 1 && cal_state <= 3) ? 2 : 0), out_duty[0], out_duty[2],
+         (uint8_t)thrust_to_duty(hold_t[0]), (uint8_t)thrust_to_duty(hold_t[1]), (uint16_t)cfg.per};
+    log_count++;
+  }
+
+  // calibration
+  if (cal_begin) { cal_begin = false; cal_t0 = 0; }
+  if (cal_state >= 1 && cal_state <= 3) {
+    if (cal_t0 == 0) { cal_t0 = now; sx = sy = 0; sn = 0; }
+    if (!have) { cal_duty = 0; cal_state = -1; cal_msg = "ball lost"; cal_t0 = 0; return; }
+    uint32_t el = now - cal_t0;
+    if (cal_state == 2) {
+      if (el >= 700) { cal_state = 3; cal_t0 = now; sx = sy = 0; sn = 0; }  // ramp (~0.3 s) + props up to speed
+      return;
+    }
+    if (b.found) { sx += ex; sy += ey; sn++; }
+    if (el < (uint32_t)cfg.per) return;
+    if (sn < 10) { cal_duty = 0; cal_state = -1; cal_msg = "too few frames"; cal_t0 = 0; return; }
+    if (cal_state == 1) {
+      bx0 = sx / sn; by0 = sy / sn;
+      cal_duty = CAL_DUTY; cal_state = 2; cal_t0 = now;
+      return;
+    }
+    cal_duty = 0;
+    cal_t0 = 0;
+    float shx = sx / sn - bx0, shy = sy / sn - by0, t = thrust_of(CAL_DUTY);
+    float ax = cfg.dxa * (float)M_PI / 180, ay = cfg.dya * (float)M_PI / 180;
+    float gx = (shx * cosf(ax) + shy * sinf(ax)) / t, gy = (shx * cosf(ay) + shy * sinf(ay)) / t;
+    Serial.printf("CAL: shift (%.1f, %.1f) px, G x %.0f y %.0f px per full thrust\n", shx, shy, gx, gy);
+    if (gx < 10 || gy < 10) { cal_state = -1; cal_msg = "push moved the ball the wrong way or too little"; return; }
+    gain_x = gx; gain_y = gy;
+    prefs.putFloat("gain_x", gx); prefs.putFloat("gain_y", gy);
+    cal_state = 4; cal_msg = "ok";
+    return;
+  }
+
+  // position history, long enough for a 6 s swing (long winch line)
+  static const int HN = 160;
+  static float hx[HN], hy[HN];
+  static uint32_t ht[HN];
+  static int hn = 0;
+  if (b.found) { hx[hn % HN] = ex; hy[hn % HN] = ey; ht[hn % HN] = now; hn++; }
+
+  // STAB
+  //  1. damping: the push acts ~0.47 s after the command (fitted from the log), more than a quarter of a
+  //     1.8 s swing. So predict the swing `lead` ms ahead and push against the motion it will have then.
+  //  2. hold: the droid doesn't stay where it's pushed; holding it off its natural hanging point needs a
+  //     steady push, and that point moves (winch, wind, cables). Learned while running: every swing period,
+  //     average the position over that swing (cancels the swing) and correct the steady push by
+  //     hg * (centre error / G). The change is ramped over the next swing period, so it adds no new swing.
+  //  The damping pushes around the steady push, so it works both ways once there is a hold push.
+  //  Period and G are fixed (cfg.per, CAL): online estimates from the controlled swing were biased and made
+  //  it worse in testing, while fixed values stayed stable for periods 1.3-2.6 s and G 0.6-1.6x.
+  static bool was_on = false;
+  static float ws[2], h0[2], h1[2];
+  static uint32_t win_t0;
+  static int wn;
+  float swing_ms = cfg.per;
+  if (stab_on && !was_on) {
+    for (int i = 0; i < 2; i++) { hold_t[i] = h0[i] = h1[i] = 0; ws[i] = 0; }
+    wn = 0; win_t0 = now;
+  }
+  was_on = stab_on;
+  if (!stab_on || !have) { if (!stab_on) stab_t = 0; return; }  // ball lost: motor_tick drops the push after 0.3 s
+
+  float cx = 0, cy = 0;
+  int cn = 0;
+  for (int i = 0; i < HN && i < hn; i++) {
+    int j = (hn - 1 - i) % HN;
+    if (now - ht[j] > (uint32_t)swing_ms) break;
+    cx += hx[j]; cy += hy[j]; cn++;
+  }
+  if (cn) { cx /= cn; cy /= cn; }
+  float w = 2 * (float)M_PI * 1000 / swing_ms, wl = w * cfg.lead / 1000.0f, cw = cosf(wl), sw = sinf(wl);
+  float ramp = min(1.0f, (now - win_t0) / swing_ms);
+  int ang[2] = {cfg.dxa, cfg.dya};
+  float g[2] = {gain_x, gain_y};
+  uint32_t t[2];
+  for (int i = 0; i < 2; i++) {
+    float a = ang[i] * (float)M_PI / 180, dx = cosf(a), dy = sinf(a);
+    float s = ex * dx + ey * dy;                // ball position along this motor's push direction (px)
+    float q = s - (cx * dx + cy * dy);          // where in the swing we are
+    float v = vx * dx + vy * dy;                // speed along this direction (px/s)
+    float v_ahead = v * cw - w * q * sw;        // speed when this command's push actually acts
+    hold_t[i] = h0[i] + (h1[i] - h0[i]) * ramp;
+    ws[i] += s;
+    float u = hold_t[i] + cfg.pd * 0.01f * -v_ahead / g[i];
+    t[i] = (uint32_t)(constrain(u, 0.0f, cfg.tmax / 100.0f) * 10000);
+  }
+  wn++;
+  if (now - win_t0 >= (uint32_t)swing_ms && wn >= 10) {   // one swing done: new steady push
+    for (int i = 0; i < 2; i++) {
+      float c = ws[i] / wn;                     // average position over the swing (target 0 = centre)
+      h0[i] = hold_t[i];
+      h1[i] = constrain(hold_t[i] - cfg.hg * 0.01f * c / g[i], 0.0f, cfg.tmax * 0.006f);  // leave 40 % for damping
+      ws[i] = 0;
+    }
+    wn = 0; win_t0 = now;
+  }
+  stab_t = (t[1] << 16) | t[0];
+  stab_ms = now;
+}
+
+static esp_err_t log_handler(httpd_req_t *req) {
+  httpd_resp_set_type(req, "text/csv");
+  httpd_resp_sendstr_chunk(req, "ms,found,mode,x10,y10,vx,vy,dutyX,dutyY,holdX,holdY,period\n");  // mode: 0 manual, 1 STAB, 2 CAL
+  uint32_t n = logbuf ? log_count : 0, first = n > LOG_N ? n - LOG_N : 0;
+  char line[64];
+  for (uint32_t i = first; i < n; i++) {
+    const LogRow &r = logbuf[i % LOG_N];
+    snprintf(line, sizeof(line), "%u,%u,%u,%d,%d,%d,%d,%u,%u,%u,%u,%u\n", (unsigned)r.ms, r.found, r.mode, r.x, r.y, r.vx, r.vy,
+             r.dx, r.dy, r.hx, r.hy, r.per);
+    httpd_resp_sendstr_chunk(req, line);
+  }
+  return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+static void motor_tick(void *) {
+  static bool spin[4] = {false, false, false, false};
+  static bool on = false;                 // any motor powered
+
+  bool live = on || stab_on || cal_duty;
+  if (live && millis() - motor_last_ms > MOTOR_TIMEOUT_MS) { motor_kill = true; motor_stop_why = "page silent 1 s"; }
+  if (live && WiFi.status() != WL_CONNECTED) { motor_kill = true; motor_stop_why = "wifi lost"; }
+  if (motor_kill) {
+    motor_req = 0;
+    stab_on = false;
+    if (cal_state >= 1 && cal_state <= 3) { cal_state = -1; cal_msg = "stopped"; }
+    cal_duty = 0;
+    motor_kill = false;
+    digitalWrite(MOTOR_STBY, LOW);
+    for (int i = 0; i < 4; i++) { ledcWrite(MOTOR_PIN[i], 0); spin[i] = false; out_duty[i] = 0; }
+    on = false;
+    return;
+  }
+
+  uint32_t req = motor_req;
+  int mask = req >> 8, pct = min((int)(req & 0xFF), MOTOR_MAX_PCT);
+  bool stab = stab_on;
+  uint32_t st = (stab && millis() - stab_ms < 300) ? stab_t : 0;  // ball lost / tracker stalled: no push
+  bool any = false;
+  for (int i = 0; i < 4; i++) {
+    float d = (mask >> i & 1) ? pct : 0;  // manual: raw duty
+    if (stab) {                            // STAB: +X and +Y only, idling at cfg.idle
+      float t = i == 0 ? (st & 0xFFFF) / 10000.0f : i == 2 ? (st >> 16) / 10000.0f : 0;
+      d = (i == 0 || i == 2) ? max(thrust_to_duty(t), (float)cfg.idle) : 0;
+      if (d < (spin[i] ? DUTY_STOP : DUTY_START)) d = 0;  // below what the prop can do: off
+    }
+    if (cal_duty) d = (i == 0 || i == 2) ? cal_duty : 0;  // CAL: +X and +Y equal
+    if ((stab || cal_duty) && d > out_duty[i] + CTRL_RISE) d = out_duty[i] + CTRL_RISE;  // controller soft start
+    d = min(d, (float)MOTOR_MAX_PCT);
+    spin[i] = d > 0;
+    any |= spin[i];
+    ledcWrite(MOTOR_PIN[i], (int)(d * 255 / 100 + 0.5f));
+    out_duty[i] = (uint8_t)(d + 0.5f);
+  }
+  digitalWrite(MOTOR_STBY, any ? HIGH : LOW);
+  on = any;
+}
+
+static void motor_init() {
+  pinMode(MOTOR_STBY, OUTPUT);
+  digitalWrite(MOTOR_STBY, LOW);
+  for (int i = 0; i < 4; i++) {
+    pinMode(MOTOR_PIN[i], OUTPUT);
+    digitalWrite(MOTOR_PIN[i], LOW);
+    // explicit LEDC channels 2-5 (timers 1-2): the camera XCLK uses channel 0 / timer 0
+    ledcAttachChannel(MOTOR_PIN[i], 20000, 8, 2 + i);  // 20 kHz: above hearing
+    ledcWrite(MOTOR_PIN[i], 0);
+  }
+  esp_timer_handle_t t;
+  esp_timer_create_args_t a = {};
+  a.callback = motor_tick;
+  a.name = "motors";
+  esp_timer_create(&a, &t);
+  esp_timer_start_periodic(t, 20 * 1000);
+}
+
+// /motor?m=MASK&d=PCT  run the motors in MASK (bit0 +X, bit1 -X, bit2 +Y, bit3 -Y) at PCT %, all others off
+// /motor?stop=1        stop all
+// /motor               status only (keeps the motors alive)
+// Only stores the request; the motor timer does the rest.
+static esp_err_t motor_handler(httpd_req_t *req) {
+  char q[64], v[12];
+  motor_last_ms = millis();
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+    if (httpd_query_key_value(q, "stop", v, sizeof(v)) == ESP_OK) {
+      motor_req = 0;
+      motor_kill = true;
+    } else if (httpd_query_key_value(q, "stab", v, sizeof(v)) == ESP_OK) {
+      motor_req = 0;                       // manual off; STAB takes over (or everything off)
+      cal_duty = 0; if (cal_state >= 1 && cal_state <= 3) cal_state = 0;
+      stab_on = atoi(v) == 1;
+    } else if (httpd_query_key_value(q, "cal", v, sizeof(v)) == ESP_OK) {
+      motor_req = 0; stab_on = false;      // CAL runs alone
+      cal_msg = "running"; cal_begin = true; cal_state = 1;
+    } else if (httpd_query_key_value(q, "m", v, sizeof(v)) == ESP_OK) {
+      stab_on = false;                     // any manual command ends STAB and CAL
+      cal_duty = 0; if (cal_state >= 1 && cal_state <= 3) { cal_state = 0; cal_msg = "cancelled"; }
+      int m = constrain(atoi(v), 0, 15), d = 0;
+      if (httpd_query_key_value(q, "d", v, sizeof(v)) == ESP_OK) d = constrain(atoi(v), 0, MOTOR_MAX_PCT);
+      motor_req = (m << 8) | d;
+    }
+  }
+  uint32_t r = motor_req;
+  char out[260];
+  snprintf(out, sizeof(out), "{\"m\":%u,\"d\":%u,\"s\":%d,\"tx\":%u,\"ty\":%u,\"c\":%d,\"cmsg\":\"%s\",\"gx\":%.0f,\"gy\":%.0f,"
+           "\"per\":%.0f,\"hx\":%.0f,\"hy\":%.0f}",
+           (unsigned)(r >> 8), (unsigned)(r & 0xFF), stab_on ? 1 : 0, out_duty[0], out_duty[2],
+           cal_state, (const char *)cal_msg, gain_x, gain_y, (float)cfg.per, thrust_to_duty(hold_t[0]), thrust_to_duty(hold_t[1]));
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_sendstr(req, out);
+}
+
 static esp_err_t config_handler(httpd_req_t *req) {
   char q[256];
   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
@@ -620,6 +1019,14 @@ static esp_err_t config_handler(httpd_req_t *req) {
     cfg_int(q, "ymin", cfg.ymin, 0, 255);
     cfg_int(q, "minpix", cfg.minpix, 1, GW * GH);
     cfg_int(q, "quality", cfg.quality, 10, 95);
+    cfg_int(q, "dxa", cfg.dxa, -180, 180);
+    cfg_int(q, "dya", cfg.dya, -180, 180);
+    cfg_int(q, "pd", cfg.pd, 0, 300);
+    cfg_int(q, "hg", cfg.hg, 0, 100);
+    cfg_int(q, "lead", cfg.lead, 0, 1500);
+    cfg_int(q, "per", cfg.per, 500, 8000);
+    cfg_int(q, "idle", cfg.idle, 0, 30);
+    cfg_int(q, "tmax", cfg.tmax, 0, 62);   // 62 % thrust = the 80 % duty cap
   }
   return status_handler(req);
 }
@@ -763,6 +1170,7 @@ static void start_servers() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 80;
   config.ctrl_port = 32768;
+  config.max_uri_handlers = 12;
   httpd_uri_t uris[] = {
     {.uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL},
     {.uri = "/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL},
@@ -771,6 +1179,8 @@ static void start_servers() {
     {.uri = "/reg", .method = HTTP_GET, .handler = reg_handler, .user_ctx = NULL},
     {.uri = "/calibrate", .method = HTTP_GET, .handler = calibrate_handler, .user_ctx = NULL},
     {.uri = "/bench", .method = HTTP_GET, .handler = bench_handler, .user_ctx = NULL},
+    {.uri = "/motor", .method = HTTP_GET, .handler = motor_handler, .user_ctx = NULL},
+    {.uri = "/log", .method = HTTP_GET, .handler = log_handler, .user_ctx = NULL},
   };
   if (httpd_start(&web_httpd, &config) == ESP_OK)
     for (auto &u : uris) httpd_register_uri_handler(web_httpd, &u);
@@ -844,15 +1254,21 @@ static bool init_camera() {
 }
 
 void setup() {
+  motor_init();  // first: both DRV8833s asleep, all motor inputs LOW (floating pins made the motors buzz)
+
   Serial.begin(115200);
   delay(500);
   Serial.println("\nesp32-tracker starting");
 
   prefs.begin("tracker", false);
   if (prefs.isKey("focal_px")) { focal_px = prefs.getFloat("focal_px", focal_px); focal_calibrated = true; }
+  gain_x = prefs.getFloat("gain_x", gain_x);
+  gain_y = prefs.getFloat("gain_y", gain_y);
+  Serial.printf("Push strength G x %.0f y %.0f px (%s)\n", gain_x, gain_y, prefs.isKey("gain_x") ? "calibrated" : "estimate");
   Serial.printf("Focal length %.1f px (%s)\n", focal_px, focal_calibrated ? "calibrated" : "default");
 
   frame_lock = xSemaphoreCreateMutex();
+  logbuf = (LogRow *)heap_caps_calloc(LOG_N, sizeof(LogRow), MALLOC_CAP_SPIRAM);
   latest_jpg = (uint8_t *)heap_caps_malloc(JPG_MAX, MALLOC_CAP_SPIRAM);
   mask_buf = (uint8_t *)heap_caps_malloc(GW * GH, MALLOC_CAP_INTERNAL);
   ero_buf = (uint8_t *)heap_caps_malloc(GW * GH, MALLOC_CAP_INTERNAL);
@@ -878,13 +1294,23 @@ void setup() {
   enc_q = xQueueCreate(1, sizeof(EncJob));
   xTaskCreatePinnedToCore(tracker_task, "tracker", 8192, NULL, 10, NULL, 1);  // core 1: tracking only
   xTaskCreatePinnedToCore(encoder_task, "encoder", 8192, NULL, 3, NULL, 0);   // core 0: best-effort JPEG
+  // Let auto white balance settle, then freeze it so colors don't drift as the droid turns
+  // or as the yellow ball fills the view. GC0308: reg 0x22 bit 1 = AWB enable; gains stay as they are.
+  delay(2000);
+  sensor_t *cam = esp_camera_sensor_get();
+  if (sensor_pid == 0x9b) { cam->set_reg(cam, 0xfe, 0xff, 0x00); cam->set_reg(cam, 0x22, 0x02, 0x00); }
+  Serial.println("White balance locked");
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   start_servers();
   Serial.printf("Ready: http://%s/  (or http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
 }
 
 void loop() {
-  delay(5000);
+  static uint32_t last_log = 0;
+  delay(100);
+  if (motor_stop_why) { Serial.printf("motors: stop (%s)\n", (const char *)motor_stop_why); motor_stop_why = NULL; }
+  if (millis() - last_log < 5000) return;
+  last_log = millis();
   if (WiFi.status() != WL_CONNECTED && wifi_multi.run() == WL_CONNECTED)  // lost Wi-Fi: rejoin any known network
     Serial.printf("Reconnected to \"%s\": http://%s/\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
   Serial.printf("track %.1f fps (max iv %.0f ms, drops %u) | enc %.1f fps %.1f ms | stream %.1f fps (%d) | ball %s %.0f mm\n",
